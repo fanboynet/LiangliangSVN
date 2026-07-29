@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LiangliangSVN</title>
+  <link rel="stylesheet" href="/style.css?v=1.2.0" />
+</head>
+<body>
+  <main id="loginView" class="login-shell">
+    <section class="login-panel">
+      <div class="brand-mark">LS</div>
+      <h1>LiangliangSVN</h1>
+      <span id="loginVersion" class="version-text">-</span>
+      <p class="muted">SVN 服务端管理控制台</p>
+      <label>用户名<input id="loginUser" autocomplete="username" value="admin" /></label>
+      <label>密码<input id="loginPass" type="password" autocomplete="current-password" /></label>
+      <button class="primary" onclick="login()">登录</button>
+      <p id="loginMessage" class="message"></p>
+    </section>
+  </main>
+
+  <main id="appView" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="side-title">
+        <span class="brand-mark small">LS</span>
+        <div class="brand-text">
+          <strong>LiangliangSVN</strong>
+          <span id="appVersion" class="version-text">-</span>
+        </div>
+      </div>
+      <nav>
+        <button class="nav active" data-page="dashboard" data-roles="super sysadmin repo_admin auditor" onclick="showPage('dashboard')">工作台</button>
+        <button class="nav" data-page="users" data-roles="super sysadmin repo_admin auditor" onclick="showPage('users')">用户</button>
+        <button class="nav" data-page="groups" data-roles="super sysadmin repo_admin auditor" onclick="showPage('groups')">用户组</button>
+        <button class="nav" data-page="repos" data-roles="super sysadmin repo_admin auditor" onclick="showPage('repos')">仓库</button>
+        <button class="nav" data-page="browser" onclick="showPage('browser')">仓库浏览</button>
+        <button class="nav" data-page="backups" data-roles="super sysadmin repo_admin auditor" onclick="showPage('backups')">备份</button>
+        <button class="nav" data-page="hooks" data-roles="super sysadmin repo_admin auditor" onclick="showPage('hooks')">Hook</button>
+        <button class="nav" data-page="rules" data-roles="super sysadmin repo_admin auditor" onclick="showPage('rules')">权限</button>
+        <button class="nav" data-page="generated" data-roles="super sysadmin repo_admin auditor" onclick="showPage('generated')">生成配置</button>
+        <button class="nav" data-page="takeover" data-roles="super sysadmin repo_admin auditor" data-perm="canMigration" onclick="showPage('takeover')">接管导入</button>
+        <button class="nav" data-page="audit" data-roles="super sysadmin repo_admin auditor" onclick="showPage('audit')">审计</button>
+        <button class="nav" data-page="initializer" data-roles="super" data-perm="canInitialize" onclick="showPage('initializer')">系统初始化</button>
+        <button class="nav" data-page="system" data-roles="super sysadmin repo_admin auditor" onclick="showPage('system')">系统</button>
+      </nav>
+    </aside>
+
+    <section class="content">
+      <header class="topbar">
+        <div>
+          <h2 id="pageTitle">工作台</h2>
+          <span id="subTitle" class="muted">管理 SVN 用户、用户组、仓库与 authz 权限</span>
+        </div>
+        <div class="user-pill">
+          <span id="currentUser">-</span>
+          <button onclick="logout()">退出</button>
+        </div>
+      </header>
+
+      <section id="dashboardPage" class="page">
+        <div class="metric-grid">
+          <article class="metric"><span>用户</span><strong id="mUsers">0</strong></article>
+          <article class="metric"><span>用户组</span><strong id="mGroups">0</strong></article>
+          <article class="metric"><span>仓库</span><strong id="mRepos">0</strong></article>
+          <article class="metric"><span>权限规则</span><strong id="mRules">0</strong></article>
+        </div>
+        <section class="panel">
+          <div class="panel-head">
+            <h3>最近审计</h3>
+            <button onclick="loadAll()">刷新</button>
+          </div>
+          <div id="recentAudit" class="timeline"></div>
+        </section>
+      </section>
+
+      <section id="usersPage" class="page hidden">
+        <section class="panel" data-perm="canManageUsers">
+          <div class="panel-head">
+            <h3>用户管理</h3>
+            <button class="primary" onclick="openUserModal()">新增用户</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="table-wrap"><table id="usersTable"></table></div>
+          <div id="usersPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="groupsPage" class="page hidden">
+        <section class="panel" data-perm="canManageGroups">
+          <div class="panel-head">
+            <h3>用户组管理</h3>
+            <button class="primary" onclick="openGroupModal()">新增用户组</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="table-wrap"><table id="groupsTable"></table></div>
+          <div id="groupsPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="reposPage" class="page hidden">
+        <section class="panel" data-perm="canManageRepos">
+          <div class="panel-head">
+            <h3>仓库管理</h3>
+            <button class="primary" onclick="openRepoModal()">新增仓库登记</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="table-wrap"><table id="reposTable"></table></div>
+          <div id="reposPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="browserPage" class="page hidden">
+        <section class="panel svn-browser-shell">
+          <aside class="svn-repo-pane">
+            <div class="pane-head">
+              <h3>仓库</h3>
+              <button onclick="loadBrowserRepos()" title="刷新仓库列表">刷新</button>
+            </div>
+            <input id="browserRepoFilter" placeholder="搜索仓库" oninput="renderBrowserRepos()" />
+            <div id="browserRepoList" class="svn-repo-list"></div>
+            <div id="browserReposPager" class="pager compact-pager"></div>
+            <div class="recent-head">
+              <h3>收藏路径</h3>
+              <button onclick="clearBrowserFavorites()">清空</button>
+            </div>
+            <div id="browserFavoriteList" class="svn-repo-list recent-list"></div>
+            <div class="recent-head">
+              <h3>最近访问</h3>
+              <button onclick="clearBrowserRecent()">清空</button>
+            </div>
+            <div id="browserRecentList" class="svn-repo-list recent-list"></div>
+          </aside>
+          <section class="svn-content-pane">
+            <div class="browser-toolbar">
+              <div>
+                <h3 id="browserRepoTitle">请选择仓库</h3>
+                <div id="browserMeta" class="browser-meta muted"></div>
+              </div>
+              <div class="browser-actions">
+                <input id="browserRev" type="hidden" value="HEAD" />
+                <button id="browserVersionButton" class="version-pill" onclick="openBrowserRevisionMenu()">最新版本</button>
+                <div class="browser-search-box">
+                  <input id="browserSearch" placeholder="搜索或跳转..." autocomplete="off" oninput="updateBrowserSuggest()" onkeydown="handleBrowserSearchKey(event)" />
+                  <div id="browserSuggest" class="browser-suggest hidden"></div>
+                </div>
+                <button onclick="refreshBrowserTree()">刷新</button>
+                <button onclick="searchBrowser('path')">搜索路径</button>
+                <button onclick="searchBrowser('content')">全文搜索</button>
+                <button onclick="showBrowserHistoryView()">历史</button>
+                <button onclick="showBrowserChanged()">变更</button>
+                <button onclick="showBrowserDiffForCurrent()">差异</button>
+              </div>
+            </div>
+            <nav id="browserBreadcrumb" class="breadcrumb"></nav>
+            <div id="browserViewTabs" class="browser-view-tabs"></div>
+            <div id="browserWorkspaceBody"></div>
+            <div class="table-wrap browser-table-wrap hidden"><table id="browserTreeTable" class="browser-table"></table></div>
+            <div id="browserEmpty" class="empty-state hidden"></div>
+            <section id="browserFilePanel" class="file-panel hidden">
+              <div class="panel-head">
+                <h3 id="browserFileTitle">文件预览</h3>
+                <div class="actions">
+                  <button onclick="showBrowserDiff(state.browser.selectedFilePath)">差异</button>
+                  <button onclick="showBrowserHistoryView(state.browser.selectedFilePath)">历史</button>
+                  <button onclick="downloadBrowserFile()">原始文件</button>
+                  <button onclick="closeBrowserFile()">关闭</button>
+                </div>
+              </div>
+              <pre id="browserFileContent" class="browser-output"></pre>
+            </section>
+          </section>
+        </section>
+      </section>
+
+      <section id="backupsPage" class="page hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h3>仓库备份</h3>
+            <button onclick="loadBackups()">刷新</button>
+          </div>
+          <div class="form-grid" data-perm="canManageRepos">
+            <label>备份路径<input id="restoreBackupPath" placeholder="从下方列表复制备份路径" /></label>
+            <label>新仓库标识<input id="restoreRepoKey" placeholder="project-a-restore" /></label>
+            <label>显示名<input id="restoreDisplay" placeholder="项目 A 恢复库" /></label>
+            <button class="primary" onclick="restoreBackup()">恢复到新仓库</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="table-wrap"><table id="backupsTable"></table></div>
+          <div id="backupsPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="hooksPage" class="page hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h3>Hook 文件状态</h3>
+            <button onclick="loadHooks()">刷新</button>
+          </div>
+          <div class="table-wrap"><table id="hooksTable"></table></div>
+          <div id="hooksPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="rulesPage" class="page hidden">
+        <section class="panel permission-workspace">
+          <aside class="permission-repos">
+            <div class="panel-head compact-head">
+              <h3>仓库</h3>
+              <button onclick="renderPermissionWorkspace()">刷新</button>
+            </div>
+            <div id="permissionRepoList" class="repo-list"></div>
+          </aside>
+          <div class="permission-main">
+            <div class="panel-head">
+              <div>
+                <h3 id="permissionRepoTitle">请选择仓库</h3>
+                <span class="muted">选择仓库后，为用户组或用户配置访问权限。</span>
+              </div>
+              <button class="danger" data-perm="canManagePermissions" onclick="applyGenerated()">应用生成文件</button>
+            </div>
+            <div class="permission-toolbar">
+              <label>路径<input id="permissionPath" value="/" onchange="renderPermissionWorkspace()" /></label>
+              <div class="segmented">
+                <button id="permissionTabGroup" onclick="setPermissionSubjectType('group')">用户组</button>
+                <button id="permissionTabUser" onclick="setPermissionSubjectType('user')">用户</button>
+              </div>
+            </div>
+            <div class="table-wrap"><table id="permissionAssignmentsTable"></table></div>
+            <div id="permissionAssignmentsPager" class="pager"></div>
+          </div>
+        </section>
+      </section>
+
+      <section id="generatedPage" class="page hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h3>authz / passwd 预览</h3>
+            <div class="actions">
+              <button onclick="previewGenerated()">刷新预览</button>
+              <button class="danger" data-perm="canManagePermissions" onclick="applyGenerated()">应用生成文件</button>
+            </div>
+          </div>
+          <div class="code-grid">
+            <label>authz<textarea id="authzPreview" spellcheck="false"></textarea></label>
+            <label>passwd<textarea id="passwdPreview" spellcheck="false"></textarea></label>
+          </div>
+          <div class="code-grid diff-grid">
+            <label>authz diff<textarea id="authzDiffPreview" spellcheck="false"></textarea></label>
+            <label>passwd diff<textarea id="passwdDiffPreview" spellcheck="false"></textarea></label>
+          </div>
+          <p id="generatedMessage" class="message"></p>
+        </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h3>authz 快照</h3>
+            <button onclick="loadSnapshots()">刷新快照</button>
+          </div>
+          <div class="table-wrap"><table id="snapshotsTable"></table></div>
+          <div id="snapshotsPager" class="pager"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h3>结构化规则快照</h3>
+            <div class="actions">
+              <button data-perm="canManagePermissions" onclick="createRuleSnapshot()">创建快照</button>
+              <button onclick="loadRuleSnapshots()">刷新快照</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table id="ruleSnapshotsTable"></table></div>
+          <div id="ruleSnapshotsPager" class="pager"></div>
+          <textarea id="ruleSnapshotPreview" class="migration-data" spellcheck="false"></textarea>
+        </section>
+      </section>
+
+      <section id="auditPage" class="page hidden">
+        <section class="panel">
+          <div class="table-wrap"><table id="auditTable"></table></div>
+          <div id="auditPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="takeoverPage" class="page hidden">
+        <section class="panel" data-perm="canMigration">
+          <div class="panel-head">
+            <h3>现有 SVN 接管</h3>
+            <div class="actions">
+              <button onclick="loadTakeoverPreview()">扫描预览</button>
+              <button class="primary" onclick="importTakeoverData()">确认导入</button>
+            </div>
+          </div>
+          <div id="takeoverSummary" class="metric-grid compact-metrics"></div>
+          <div class="takeover-options">
+            <label><input id="takeoverImportRepos" type="checkbox" checked /> 导入仓库登记</label>
+            <label><input id="takeoverImportUsers" type="checkbox" checked /> 导入 passwd 用户</label>
+            <label><input id="takeoverImportAuthz" type="checkbox" checked /> 导入 authz 用户组和权限</label>
+            <label><input id="takeoverOverwriteUsers" type="checkbox" /> 覆盖已有用户的 SVN 密码哈希</label>
+            <label><input id="takeoverClearRules" type="checkbox" /> 导入前清空现有权限规则</label>
+          </div>
+          <div id="takeoverPaths" class="timeline"></div>
+          <p id="takeoverMessage" class="message"></p>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>仓库预览</h3></div>
+          <div class="table-wrap"><table id="takeoverReposTable"></table></div>
+          <div id="takeoverReposPager" class="pager"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>用户预览</h3></div>
+          <div class="table-wrap"><table id="takeoverUsersTable"></table></div>
+          <div id="takeoverUsersPager" class="pager"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>用户组预览</h3></div>
+          <div class="table-wrap"><table id="takeoverGroupsTable"></table></div>
+          <div id="takeoverGroupsPager" class="pager"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>权限规则预览</h3></div>
+          <div class="table-wrap"><table id="takeoverRulesTable"></table></div>
+          <div id="takeoverRulesPager" class="pager"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>导入警告</h3></div>
+          <div id="takeoverWarnings" class="timeline"></div>
+          <div id="takeoverWarningsPager" class="pager"></div>
+        </section>
+      </section>
+
+      <section id="initializerPage" class="page hidden">
+        <section class="panel initializer-detect-panel">
+          <div class="panel-head">
+            <div>
+              <h3>运行环境</h3>
+              <span class="muted">操作系统、权限、包管理器和已安装组件</span>
+            </div>
+            <button onclick="loadInitializerDetect(true)">重新检测</button>
+          </div>
+          <div id="initializerEnvironment" class="metric-grid initializer-metrics"></div>
+          <div id="initializerCommandChecks" class="initializer-command-grid"></div>
+        </section>
+
+        <section class="panel initializer-config-panel">
+          <div class="panel-head">
+            <div>
+              <h3>安装方案</h3>
+              <span class="muted">脚本生成与系统执行相互独立</span>
+            </div>
+            <span id="initializerExecutePolicy" class="status-badge status-idle">检测中</span>
+          </div>
+
+          <div class="initializer-stepbar" aria-label="初始化流程">
+            <span class="active">1 环境</span>
+            <span>2 参数</span>
+            <span>3 审阅</span>
+            <span>4 执行</span>
+          </div>
+
+          <div class="initializer-form-grid">
+            <label>目标操作系统
+              <select id="initializerPlatform" onchange="initializerPlatformChanged()">
+                <option value="auto">自动识别</option>
+                <option value="debian">Debian / Ubuntu</option>
+                <option value="rhel">RHEL / CentOS / Rocky / Alma</option>
+                <option value="suse">openSUSE / SLES</option>
+                <option value="windows">Windows（实验性）</option>
+              </select>
+            </label>
+            <label>仓库初始根目录
+              <input id="initializerRepoRoot" value="/var/svn" />
+            </label>
+          </div>
+
+          <fieldset class="initializer-fieldset">
+            <legend>部署模式</legend>
+            <div class="initializer-mode-grid">
+              <label class="initializer-mode-option">
+                <input type="radio" name="initializerMode" value="apache_http" checked onchange="renderInitializerFields()" />
+                <span><strong>Apache HTTP(S)</strong><small>mod_dav_svn 与平台账号权限完整联动</small></span>
+              </label>
+              <label class="initializer-mode-option">
+                <input type="radio" name="initializerMode" value="svnserve" onchange="renderInitializerFields()" />
+                <span><strong>svnserve</strong><small>轻量 3690 服务，密码库独立维护</small></span>
+              </label>
+              <label class="initializer-mode-option">
+                <input type="radio" name="initializerMode" value="tools_only" onchange="renderInitializerFields()" />
+                <span><strong>仅 SVN 工具</strong><small>安装 svn、svnadmin、svnlook 和 svnauthz</small></span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="initializer-form-grid initializer-service-fields">
+            <label>服务主机名
+              <input id="initializerServerName" value="svn.example.com" placeholder="svn.example.com" />
+            </label>
+            <label>服务运行用户
+              <input id="initializerServiceUser" value="www-data" />
+            </label>
+            <label>服务运行用户组
+              <input id="initializerServiceGroup" value="www-data" />
+            </label>
+            <label>authz 文件
+              <input id="initializerAuthzPath" value="/etc/liangliangsvn/authz" />
+            </label>
+          </div>
+
+          <div class="initializer-form-grid initializer-apache-fields">
+            <label>访问协议
+              <select id="initializerHttpProtocol" onchange="renderInitializerFields()">
+                <option value="https" selected>HTTPS</option>
+                <option value="http">HTTP</option>
+              </select>
+            </label>
+            <label>Apache 端口
+              <input id="initializerApachePort" type="number" min="1" max="65535" value="443" />
+            </label>
+            <label>访问路径
+              <input id="initializerApacheUrlPath" value="/svn" />
+            </label>
+            <label>Apache passwd 文件
+              <input id="initializerPasswdPath" value="/etc/liangliangsvn/passwd" />
+            </label>
+            <label class="initializer-certificate-field">证书方式
+              <select id="initializerCertificateMode" onchange="renderInitializerFields()">
+                <option value="self_signed" selected>生成自签名证书</option>
+                <option value="existing">使用已有证书</option>
+              </select>
+            </label>
+            <label class="initializer-certificate-field">证书文件
+              <input id="initializerCertificatePath" value="/etc/liangliangsvn/tls/server.crt" />
+            </label>
+            <label class="initializer-certificate-field">私钥文件
+              <input id="initializerPrivateKeyPath" value="/etc/liangliangsvn/tls/server.key" />
+            </label>
+          </div>
+
+          <div class="initializer-form-grid initializer-svnserve-fields hidden">
+            <label>svnserve 端口
+              <input id="initializerSvnservePort" type="number" min="1" max="65535" value="3690" />
+            </label>
+            <label>svnserve 独立密码库
+              <input id="initializerSvnservePasswdPath" value="/etc/liangliangsvn/svnserve-passwd" />
+            </label>
+          </div>
+
+          <fieldset class="initializer-fieldset">
+            <legend>初始化内容</legend>
+            <div class="initializer-check-grid">
+              <label><input id="initializerCreateRepo" type="checkbox" checked onchange="renderInitializerFields()" /> 创建初始仓库</label>
+              <label><input id="initializerCreateAuthFiles" type="checkbox" checked /> 不存在时创建认证文件</label>
+              <label><input id="initializerCreateServiceUser" type="checkbox" /> 创建 svnserve 系统账号</label>
+              <label><input id="initializerOpenFirewall" type="checkbox" checked /> 开放服务端口</label>
+              <label><input id="initializerConfigureSelinux" type="checkbox" /> 配置 SELinux 上下文</label>
+              <label><input id="initializerUpdatePackageIndex" type="checkbox" checked /> 刷新软件包索引</label>
+              <label><input id="initializerEnableService" type="checkbox" checked /> 设置服务开机启动</label>
+              <label><input id="initializerStartService" type="checkbox" checked /> 安装完成后启动服务</label>
+            </div>
+            <div id="initializerRepoNameRow" class="initializer-form-grid compact-form-grid">
+              <label>初始仓库名
+                <input id="initializerRepoName" value="repository" />
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="initializer-actions">
+            <button class="primary" onclick="generateInitializerPreview()">生成安装脚本</button>
+            <span id="initializerFormMessage" class="message"></span>
+          </div>
+        </section>
+
+        <section id="initializerPreviewPanel" class="panel hidden">
+          <div class="panel-head">
+            <div>
+              <h3>脚本审阅</h3>
+              <span id="initializerScriptPath" class="muted"></span>
+            </div>
+            <div class="actions">
+              <button onclick="copyInitializerScript()">复制脚本</button>
+              <button id="initializerExecuteButton" class="danger" onclick="openInitializerExecuteModal()">执行安装</button>
+            </div>
+          </div>
+          <div id="initializerWarnings" class="initializer-warning-list"></div>
+          <textarea id="initializerScriptPreview" class="initializer-script" readonly spellcheck="false"></textarea>
+          <details class="initializer-config-preview">
+            <summary>安装成功后建议写入 app.ini 的配置</summary>
+            <pre id="initializerRecommendedConfig" class="browser-output compact-output"></pre>
+          </details>
+        </section>
+
+        <section id="initializerExecutionPanel" class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>执行状态</h3>
+              <span id="initializerExecutionMeta" class="muted">当前没有初始化任务</span>
+            </div>
+            <div class="actions">
+              <span id="initializerTaskStatus" class="status-badge status-idle">未执行</span>
+              <button onclick="loadInitializerStatus()">刷新日志</button>
+              <button id="initializerApplyConfigButton" class="primary hidden" onclick="applyInitializerConfig()">应用推荐配置</button>
+            </div>
+          </div>
+          <pre id="initializerExecutionLog" class="browser-output initializer-log">等待执行任务。</pre>
+        </section>
+      </section>
+
+      <section id="systemPage" class="page hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h3>系统检查</h3>
+            <button onclick="loadSystemStatus()">刷新</button>
+          </div>
+          <div id="systemSummary" class="timeline"></div>
+          <pre id="systemOutput" class="browser-output"></pre>
+        </section>
+        <section class="panel" data-perm="canMigration">
+          <div class="panel-head">
+            <h3>迁移工具</h3>
+            <div class="actions">
+              <button onclick="exportMigrationData()">导出 JSON</button>
+              <button class="danger" onclick="importMigrationData()">导入并替换当前库</button>
+            </div>
+          </div>
+          <textarea id="migrationData" class="migration-data" spellcheck="false"></textarea>
+          <p id="migrationMessage" class="message"></p>
+        </section>
+      </section>
+    </section>
+  </main>
+
+  <div id="modalRoot" class="modal-root hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js?v=1.2.0"></script>
+</body>
+</html>
