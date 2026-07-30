@@ -6,7 +6,7 @@ unit u_system;
 interface
 
 uses
-  SysUtils, fpjson, u_config, u_common, u_command, u_svnrepo;
+  SysUtils, fpjson, u_config, u_common, u_command, u_svnrepo, u_crypto;
 
 { 系统检查单元。
   运维人员可以通过 Web UI 直接查看关键命令、目录和数据库配置状态。 }
@@ -82,7 +82,9 @@ begin
   CanWrite := False;
   if DirectoryExists(APath) then
   begin
-    TestFile := IncludeTrailingPathDelimiter(APath) + '.liangliangsvn_write_test_' + IntToStr(Random(1000000));
+    { 可写性探测名称不可预测，避免其他本机用户预建同名符号链接。 }
+    TestFile := IncludeTrailingPathDelimiter(APath) +
+      '.liangliangsvn_write_test_' + GenerateSecureToken(8);
     try
       WriteTextFileUtf8(TestFile, 'ok');
       CanWrite := FileExists(TestFile);
@@ -184,7 +186,7 @@ end;
 
 function BuildSystemStatus(AConfig: TAppConfig; ARepos: TJSONArray): TJSONObject;
 var
-  Commands, Dirs, Browser: TJSONObject;
+  Commands, Dirs, Browser, Security: TJSONObject;
 begin
   Result := TJSONObject.Create;
   Result.Add('version', APP_VERSION);
@@ -197,6 +199,7 @@ begin
   Commands.Add('svnlook', CheckCommandVersion(AConfig.SvnLookBin));
   Commands.Add('svnadmin', CheckCommandVersion(AConfig.SvnAdminBin));
   Commands.Add('svnauthz', CheckCommandVersion(AConfig.SvnAuthzBin));
+  Commands.Add('htpasswd', CheckCommandVersion(AConfig.HtpasswdBin));
   Commands.Add('apacheReload', CheckCommandVersion(AConfig.ApacheReloadBin));
   Result.Add('commands', Commands);
 
@@ -214,6 +217,18 @@ begin
   Browser := TJSONObject.Create;
   Browser.Add('maxTextBytes', AConfig.BrowserMaxTextBytes);
   Result.Add('browser', Browser);
+
+  Security := TJSONObject.Create;
+  Security.Add('listenHost', AConfig.Host);
+  Security.Add('listenPort', AConfig.Port);
+  Security.Add('loopbackOnly', SameText(AConfig.Host, '127.0.0.1') or
+    SameText(AConfig.Host, '::1') or SameText(AConfig.Host, 'localhost'));
+  Security.Add('cookieSecure', AConfig.CookieSecure);
+  Security.Add('authzValidateEnabled', AConfig.EnableAuthzValidate);
+  Security.Add('rawHookEditorEnabled', AConfig.EnableRawHookEditor);
+  Security.Add('rawHookMaxBytes', AConfig.RawHookMaxBytes);
+  Security.Add('htpasswdBcryptCost', AConfig.HtpasswdBcryptCost);
+  Result.Add('security', Security);
 end;
 
 end.

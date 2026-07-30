@@ -30,6 +30,8 @@ type
     SvnAuthzBin: string;
     SvnLookBin: string;
     SvnBin: string;
+    HtpasswdBin: string;
+    HtpasswdBcryptCost: Integer;
     SvnPublicBaseUrl: string;
     RepoOwner: string;
     RepoGroup: string;
@@ -42,6 +44,9 @@ type
     LoginFailLimit: Integer;
     LoginLockMinutes: Integer;
     SessionTimeoutMinutes: Integer;
+    CookieSecure: Boolean;
+    EnableRawHookEditor: Boolean;
+    RawHookMaxBytes: Integer;
     LogDir: string;
     BootstrapAdmin: string;
     BootstrapPassword: string;
@@ -60,7 +65,9 @@ implementation
 constructor TAppConfig.Create;
 begin
   AppRoot := ExpandFileName(GetCurrentDir);
-  Host := '0.0.0.0';
+  { 默认只监听回环地址，由 Apache/Nginx HTTPS 反向代理对外提供服务。
+    运维必须显式修改 host 才能让内置明文 HTTP 服务直接暴露到网卡。 }
+  Host := '127.0.0.1';
   Port := 8080;
   DataDir := JoinPathSafe(AppRoot, 'data');
   WebRoot := JoinPathSafe(AppRoot, 'web');
@@ -76,11 +83,13 @@ begin
   SvnAuthzBin := '/usr/bin/svnauthz';
   SvnLookBin := '/usr/bin/svnlook';
   SvnBin := '/usr/bin/svn';
+  HtpasswdBin := '/usr/bin/htpasswd';
+  HtpasswdBcryptCost := 12;
   SvnPublicBaseUrl := '';
   RepoOwner := '';
   RepoGroup := '';
   RepoChmod := '';
-  EnableAuthzValidate := False;
+  EnableAuthzValidate := True;
   EnableApacheReload := False;
   ApacheReloadBin := '/usr/bin/systemctl';
   ApacheReloadArgs := 'reload apache2';
@@ -88,6 +97,9 @@ begin
   LoginFailLimit := 5;
   LoginLockMinutes := 10;
   SessionTimeoutMinutes := 120;
+  CookieSecure := True;
+  EnableRawHookEditor := False;
+  RawHookMaxBytes := 256 * 1024;
   LogDir := JoinPathSafe(AppRoot, 'logs');
   BootstrapAdmin := 'admin';
   BootstrapPassword := '';
@@ -112,8 +124,12 @@ begin
   Ini := TIniFile.Create(ConfigFilePath);
   try
     AppRoot := ExpandFileName(Ini.ReadString('app', 'root', AppRoot));
-    Host := Ini.ReadString('server', 'host', Host);
+    Host := Trim(Ini.ReadString('server', 'host', Host));
+    if Host = '' then
+      Host := '127.0.0.1';
     Port := Ini.ReadInteger('server', 'port', Port);
+    if (Port < 1) or (Port > 65535) then
+      Port := 8080;
 
     DataDir := JoinPathSafe(AppRoot, Ini.ReadString('path', 'data_dir', 'data'));
     WebRoot := JoinPathSafe(AppRoot, Ini.ReadString('path', 'web_root', 'web'));
@@ -125,6 +141,11 @@ begin
     SvnAuthzBin := Ini.ReadString('svn', 'svnauthz_bin', SvnAuthzBin);
     SvnLookBin := Ini.ReadString('svn', 'svnlook_bin', SvnLookBin);
     SvnBin := Ini.ReadString('svn', 'svn_bin', SvnBin);
+    HtpasswdBin := Ini.ReadString('svn', 'htpasswd_bin', HtpasswdBin);
+    HtpasswdBcryptCost := Ini.ReadInteger('svn', 'htpasswd_bcrypt_cost',
+      HtpasswdBcryptCost);
+    if (HtpasswdBcryptCost < 4) or (HtpasswdBcryptCost > 17) then
+      HtpasswdBcryptCost := 12;
     SvnPublicBaseUrl := Trim(Ini.ReadString('svn', 'public_base_url', SvnPublicBaseUrl));
     RepoOwner := Trim(Ini.ReadString('svn', 'repo_owner', RepoOwner));
     RepoGroup := Trim(Ini.ReadString('svn', 'repo_group', RepoGroup));
@@ -147,6 +168,13 @@ begin
     LoginFailLimit := Ini.ReadInteger('security', 'login_fail_limit', LoginFailLimit);
     LoginLockMinutes := Ini.ReadInteger('security', 'login_lock_minutes', LoginLockMinutes);
     SessionTimeoutMinutes := Ini.ReadInteger('security', 'session_timeout_minutes', SessionTimeoutMinutes);
+    CookieSecure := Ini.ReadBool('security', 'cookie_secure', CookieSecure);
+    EnableRawHookEditor := Ini.ReadBool('security', 'enable_raw_hook_editor',
+      EnableRawHookEditor);
+    RawHookMaxBytes := Ini.ReadInteger('security', 'raw_hook_max_bytes',
+      RawHookMaxBytes);
+    if (RawHookMaxBytes < 1024) or (RawHookMaxBytes > 1024 * 1024) then
+      RawHookMaxBytes := 256 * 1024;
     { 会话超时必须为正数，避免错误配置意外形成永久会话。 }
     if SessionTimeoutMinutes < 1 then
       SessionTimeoutMinutes := 120;

@@ -1,12 +1,8 @@
 # LiangliangSVN
 
-当前版本：`v1.2.1`
+当前版本：`v1.2.2`
 
 LiangliangSVN 是一个使用 FPC/Delphi 技术栈开发的 Linux SVN 服务端 Web 管理平台。当前版本提供用户、用户组、仓库登记、权限规则、`authz/passwd` 生成、类 VisualSVN 的仓库在线浏览、系统环境初始化、应用快照和审计日志能力，并内置无构建依赖的现代化 Web UI。
-
-以我对SVN的理解，能加上的功能都加上了，可以和商用化的VisualSVN有得一拼。
-
-![服务器环境初始化](./image/svninit.png)
 
 ## 1. Linux 编译
 
@@ -19,19 +15,19 @@ fpc -iV
 Debian/Ubuntu 示例：
 
 ```bash
-sudo apt install -y fpc build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates
+sudo apt install -y fpc build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates apache2-utils
 ```
 
 RHEL/CentOS/Rocky 示例：
 
 ```bash
-sudo dnf install -y fpc gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates
+sudo dnf install -y fpc gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates httpd-tools
 ```
 
 openSUSE/SLES 示例：
 
 ```bash
-sudo zypper --non-interactive install fpc gcc binutils glibc-devel sqlite3-devel sqlite3 curl ca-certificates
+sudo zypper --non-interactive install fpc gcc binutils glibc-devel sqlite3-devel sqlite3 curl ca-certificates apache2-utils
 ```
 
 已经安装 FPC 的全新服务器，也可以让编译脚本识别发行版、补齐本机链接依赖并继续编译：
@@ -195,14 +191,14 @@ repo_chmod=ug+rwX,o-rwx
 - 仓库登记编辑和删除，默认不删除磁盘 SVN 仓库目录。
 - SVN 路径级权限规则维护，支持按仓库选择用户组或用户并用按钮配置无权限、只读、读写。
 - 生成 Apache SVN 可使用的 `authz` 文件。
-- 生成 Apache htpasswd 兼容的 `{SHA}` passwd 文件。
+- 调用官方 `htpasswd` 生成 bcrypt（默认 cost 12）passwd 文件；历史 `{SHA}`/`$apr1$` 账号在成功登录或重置密码后自动升级。
 - 应用生成文件并记录快照。
 - 审计管理操作。
 - SQLite 持久化存储。
 - 第一版 JSON 数据自动迁移到 SQLite。
 - `authz/passwd` 临时文件、安全替换、旧文件备份。
-- 可选 `svnauthz validate` 校验。
-- HttpOnly Cookie 会话和 CSRF 校验。
+- 默认强制执行 `svnauthz validate`；命令缺失或校验失败时不覆盖线上配置。
+- 256 位 CSPRNG Session/CSRF、`HttpOnly; SameSite=Strict; Secure` Cookie 和写请求 CSRF 校验。
 - 类 VisualSVN 的仓库浏览 UI：左侧仓库列表、面包屑目录导航、文件表格、在线预览和原始文件入口。
 - `svnlook` 仓库浏览接口：可见仓库列表、修订信息、目录、文件内容、提交日志。
 - 仓库浏览搜索：按文件名或路径在当前目录下递归搜索，并按权限裁剪结果。
@@ -508,3 +504,17 @@ docs/源码包清理规则.MD
 - 自动把 GCC 返回的 CRT/SQLite 实际目录以 `-Fl` 传给 FPC，兼容手工安装或搜索路径陈旧的 FPC 配置。
 - 缺少依赖时在 FPC 编译前停止，并输出 Debian 12 可直接执行的安装命令。
 - 当前版本号更新为 `v1.2.1`。
+
+## 24. v1.2.2 安全加固
+
+- 内置 HTTP 服务真正绑定 `[server] host`，默认只监听 `127.0.0.1`。
+- Session、CSRF、salt 和临时名称统一使用操作系统 CSPRNG，不再调用普通 `Random`。
+- 平台密码升级为 PBKDF2-HMAC-SHA256 210000 次；Apache 密码调用官方 `htpasswd` 生成 bcrypt cost 12。
+- 历史 `$llsvn1$`、`{SHA}` 和 `$apr1$` 在成功登录或重置密码后自动升级，不再生成弱哈希。
+- 移除 URL `?token=` 认证，所有认证写请求统一要求独立 CSRF 令牌。
+- API 改为逐接口、逐方法 RBAC 白名单；迁移秘密与原始 Hook 只允许 `super`。
+- 用户摘要、权限预览、快照、diff 和审计接口统一脱敏，不返回平台或 Apache 密码哈希。
+- 仓库登记限制为 `repo_root/repoKey` 直属目录；备份恢复限制为 `repo_backup_dir` 的直属有效 hotcopy。
+- 仓库、关键目录、备份和 Hook 拒绝符号链接；原始 Hook 编辑默认关闭，模板参数使用严格白名单。
+- Cookie 默认启用 `Secure`，authz 校验默认启用；新增浏览器安全响应头和配套安全回归测试。
+- 当前版本号更新为 `v1.2.2`。

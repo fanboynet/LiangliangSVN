@@ -6,7 +6,7 @@ unit u_fileops;
 interface
 
 uses
-  Classes, SysUtils, u_common, u_command;
+  Classes, SysUtils, u_common, u_command, u_crypto;
 
 type
   { 记录配置文件安全应用后的结果，便于 API 返回和审计记录。 }
@@ -25,7 +25,9 @@ implementation
 
 function TimeSuffix: string;
 begin
-  Result := FormatDateTime('yyyymmddhhnnsszzz', Now) + '-' + IntToHex(Random(MaxInt), 8);
+  { 临时文件和备份文件名使用系统安全随机数，避免可预测名称被提前占用。 }
+  Result := FormatDateTime('yyyymmddhhnnsszzz', Now) + '-' +
+    GenerateSecureToken(8);
 end;
 
 procedure CopyFileSimple(const ASource, ATarget: string);

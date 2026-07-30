@@ -14,6 +14,13 @@ uses
   u_system, u_initializer;
 
 type
+  { TBoundFPHTTPServer 只负责公开 FPC 3.2.2 中受保护的 Address 设置。
+    HostName 在该版本中属于已废弃的 TLS 证书字段，不能用于监听绑定。 }
+  TBoundFPHTTPServer = class(TFPHTTPServer)
+  public
+    procedure SetBindAddress(const AAddress: string);
+  end;
+
   { TLiangServer 封装 HTTP 服务、路由和会话。
     第一版采用轻量 REST API + 静态文件托管，便于一个可执行文件完成部署。 }
   TLiangServer = class
@@ -21,7 +28,7 @@ type
     FConfig: TAppConfig;
     FStore: TDataStore;
     FInitializer: TSystemInitializer;
-    FHttp: TFPHTTPServer;
+    FHttp: TBoundFPHTTPServer;
     FSessions: TStringList;
     FCsrfTokens: TStringList;
     FSessionLastActivity: TStringList;
@@ -71,6 +78,12 @@ type
     procedure Run;
   end;
 
+procedure TBoundFPHTTPServer.SetBindAddress(const AAddress: string);
+begin
+  { Address 是父类提供给派生类的真实监听地址属性。 }
+  Address := AAddress;
+end;
+
 constructor TLiangServer.Create(AConfig: TAppConfig; AStore: TDataStore);
 begin
   inherited Create;
@@ -85,7 +98,9 @@ begin
   FSessionLastActivity := TStringList.Create;
   FSessionLastActivity.NameValueSeparator := '=';
 
-  FHttp := TFPHTTPServer.Create(nil);
+  FHttp := TBoundFPHTTPServer.Create(nil);
+  { 必须在激活服务前设置真实监听地址，避免只设置 Port 时退化为全网卡监听。 }
+  FHttp.SetBindAddress(FConfig.Host);
   FHttp.Port := FConfig.Port;
   FHttp.Threaded := False;
   FHttp.OnRequest := @HandleRequest;
@@ -107,6 +122,8 @@ begin
   WriteLn('监听地址: http://', FConfig.Host, ':', FConfig.Port);
   WriteLn('SQLite 数据库: ', FConfig.SQLitePath);
   WriteLn('Web 目录: ', FConfig.WebRoot);
+  if not FConfig.CookieSecure then
+    WriteLn('安全警告: cookie_secure=0，仅允许在回环地址直接 HTTP 调试时使用。');
   FHttp.Active := True;
 
   { 使用 systemd 或 start.sh 管理进程生命周期，收到 kill 后进程自然退出。 }
@@ -215,6 +232,14 @@ var
   Path: string;
 begin
   Path := RequestPath(ARequest);
+  { 所有响应先加通用浏览器安全头；API 还必须禁止浏览器和代理缓存敏感 JSON。 }
+  { FPC CustomHeaders 内部使用 Name=Value 保存键值，HTTP 服务端才会序列化为
+    "Name: Value"。直接 Add 冒号文本会产生空头名称并让浏览器拒绝整份响应。 }
+  AResponse.CustomHeaders.Values['X-Content-Type-Options'] := 'nosniff';
+  AResponse.CustomHeaders.Values['X-Frame-Options'] := 'DENY';
+  AResponse.CustomHeaders.Values['Referrer-Policy'] := 'no-referrer';
+  if Pos('/api/', Path) = 1 then
+    AResponse.CustomHeaders.Values['Cache-Control'] := 'no-store';
   try
     if Pos('/api/', Path) = 1 then
       ServeApi(ARequest, AResponse, Path)
@@ -258,8 +283,9 @@ end;
 
 function TLiangServer.CreateSession(const AUserName: string; out ACsrfToken: string): string;
 begin
-  Result := LowerCase(IntToHex(Random(MaxInt), 8) + NewSalt + IntToHex(Random(MaxInt), 8));
-  ACsrfToken := LowerCase(IntToHex(Random(MaxInt), 8) + NewSalt + IntToHex(Random(MaxInt), 8));
+  { 会话和 CSRF 各使用独立的 256 位系统安全随机值，不能共享 salt 或普通 LCG 状态。 }
+  Result := GenerateSecureToken(32);
+  ACsrfToken := GenerateSecureToken(32);
   FSessions.Values[Result] := AUserName;
   FCsrfTokens.Values[Result] := ACsrfToken;
   { 使用进程单调时钟记录活动时间，不受系统时区和人工校时影响。 }
@@ -294,9 +320,9 @@ begin
     AFromCookie := True;
     Exit;
   end;
-
-  { 保留 URL token 作为临时兼容入口，正式 Web UI 不再使用。 }
-  Result := QueryValue(ARequest, 'token');
+  { 安全版本不再接受 ?token=。URL 会进入浏览器历史、代理日志和 Referer，
+    也曾导致非 Cookie 请求绕过 CSRF，因此没有任何兼容降级路径。 }
+  Result := '';
 end;
 
 procedure TLiangServer.SetSessionCookie(AResponse: TFPHTTPConnectionResponse; const AToken: string);
@@ -308,14 +334,19 @@ begin
   Cookie.Value := AToken;
   Cookie.Path := '/';
   Cookie.HttpOnly := True;
-  Cookie.SameSite := ssLax;
+  Cookie.Secure := FConfig.CookieSecure;
+  Cookie.SameSite := ssStrict;
 end;
 
 procedure TLiangServer.ClearSessionCookie(AResponse: TFPHTTPConnectionResponse);
+var
+  CookieHeader: string;
 begin
   { Max-Age=0 让浏览器立即清除旧 Cookie；服务重启后的失效会话也走此逻辑。 }
-  AResponse.CustomHeaders.Add(
-    'Set-Cookie: LLSVN_SESSION=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  CookieHeader := 'LLSVN_SESSION=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0';
+  if FConfig.CookieSecure then
+    CookieHeader := CookieHeader + '; Secure';
+  AResponse.CustomHeaders.Values['Set-Cookie'] := CookieHeader;
 end;
 
 function TLiangServer.RunApacheReloadIfNeeded: string;
@@ -384,13 +415,13 @@ begin
     Exit;
   end;
 
-  { Cookie 会话执行写操作时要求 CSRF token。
-    URL token 兼容模式只用于临时脚本测试，不作为正式 UI 路径。 }
-  if FromCookie and (ARequest.Method <> 'GET') then
+  { 所有认证写请求都来自 Cookie，会无条件要求独立 CSRF token。 }
+  if ARequest.Method <> 'GET' then
   begin
     ExpectedCsrf := FCsrfTokens.Values[Token];
     CsrfToken := ARequest.GetCustomHeader('X-CSRF-Token');
-    if (ExpectedCsrf = '') or (CsrfToken = '') or (CsrfToken <> ExpectedCsrf) then
+    if (ExpectedCsrf = '') or (CsrfToken = '') or
+       (not SecureTextEqual(CsrfToken, ExpectedCsrf)) then
     begin
       SendError(AResponse, 403, 'CSRF 校验失败。');
       Result := False;
@@ -409,82 +440,133 @@ function TLiangServer.IsAllowedApi(const APath, AMethod, ARole: string): Boolean
     Result := Pos(APrefix, APath) = 1;
   end;
 
-  function IsAdminRole: Boolean;
+  function IsUserManager: Boolean;
   begin
     Result := (ARole = 'super') or (ARole = 'sysadmin');
   end;
 
-  function IsRepoRole: Boolean;
+  function IsRepoManager: Boolean;
   begin
-    Result := IsAdminRole or (ARole = 'repo_admin');
+    Result := IsUserManager or (ARole = 'repo_admin');
+  end;
+
+  function CanReadAdministration: Boolean;
+  begin
+    Result := IsRepoManager or (ARole = 'auditor');
   end;
 
 begin
-  { 系统初始化接口无论 GET 还是 POST 都只允许超级管理员访问。
-    该判断必须位于“管理角色 GET 默认放行”之前，不能只依赖前端隐藏菜单。 }
+  { RBAC 使用逐接口、逐方法白名单。未列出的新接口默认拒绝，
+    避免新增 GET 路由时被 repo_admin/auditor 自动继承敏感读取权限。 }
+  Result := False;
+
+  if ((APath = '/api/me') and (AMethod = 'GET')) or
+     ((APath = '/api/logout') and (AMethod = 'POST')) then
+    Exit(True);
+
+  { 仓库浏览仍由后续路径级 authz 再做一次裁剪，所有登录角色都可进入。 }
+  if StartsWithPath('/api/repos/browser/') and (AMethod = 'GET') then
+    Exit(True);
+
+  { 系统初始化可以安装软件和修改系统配置，只允许超级管理员。 }
   if StartsWithPath('/api/initializer/') then
     Exit(ARole = 'super');
 
-  { 普通用户只能读取自己的会话信息和仓库浏览接口。
-    即使绕过前端直接请求，也不能读取用户、权限、审计或系统配置。 }
-  if ARole = 'user' then
+  { 迁移数据包含平台密码哈希、Apache 密码哈希和历史快照。
+    导出改为 POST 以同时接受 CSRF 校验，导入导出均只允许超级管理员。 }
+  if StartsWithPath('/api/migration/') then
+    Exit((ARole = 'super') and
+      (((APath = '/api/migration/export') and (AMethod = 'POST')) or
+       ((APath = '/api/migration/import') and (AMethod = 'POST'))));
+
+  { 接管功能需要读取现有 passwd/authz 文件，也只允许超级管理员。 }
+  if StartsWithPath('/api/takeover/') then
+    Exit(ARole = 'super');
+
+  if StartsWithPath('/api/users') then
   begin
-    Result := ((AMethod = 'GET') and
-      ((APath = '/api/me') or StartsWithPath('/api/repos/browser/'))) or
-      ((AMethod = 'POST') and (APath = '/api/logout'));
-    Exit;
+    if (APath = '/api/users') and (AMethod = 'GET') then
+      Exit(CanReadAdministration);
+    if (APath = '/api/users/role') and (AMethod = 'POST') then
+      Exit(ARole = 'super');
+    Exit(IsUserManager and (AMethod = 'POST'));
   end;
 
-  { 其他角色的 GET 默认属于只读能力；迁移导出包含完整数据，限制给管理员。 }
-  if AMethod = 'GET' then
+  if StartsWithPath('/api/groups') then
   begin
-    if APath = '/api/migration/export' then
-      Exit(IsAdminRole);
-    if StartsWithPath('/api/takeover') then
-      Exit(IsAdminRole);
-    Exit(True);
+    if (APath = '/api/groups') and (AMethod = 'GET') then
+      Exit(CanReadAdministration);
+    Exit(IsUserManager and (AMethod = 'POST'));
   end;
 
-  { 权限模拟是只读计算，前端用 POST 传 JSON，允许所有登录用户使用。 }
-  if APath = '/api/permissions/simulate' then
-    Exit(True);
+  { 原始 Hook 内容可能含密钥，也等价于服务端代码执行能力。
+    即使是 GET 读取或 POST 保存，也只能由超级管理员访问。 }
+  if (APath = '/api/repos/hooks/content') and (AMethod = 'GET') then
+    Exit(ARole = 'super');
+  if (APath = '/api/repos/hooks/save') and (AMethod = 'POST') then
+    Exit(ARole = 'super');
 
-  if (ARole = 'auditor') or (ARole = '') then
-    Exit(False);
+  if (APath = '/api/repos/hooks/status') and (AMethod = 'GET') then
+    Exit(CanReadAdministration);
+  if ((APath = '/api/repos/hooks/disable') or
+      (APath = '/api/repos/hooks/delete') or
+      (APath = '/api/repos/hooks/template')) and (AMethod = 'POST') then
+    Exit(IsRepoManager);
 
-  if ARole = 'super' then
-    Exit(True);
+  if (APath = '/api/backups') and (AMethod = 'GET') then
+    Exit(CanReadAdministration);
 
-  if ARole = 'sysadmin' then
+  if StartsWithPath('/api/repos') then
   begin
-    { 角色授权只允许超级管理员操作，避免系统管理员自我提权。 }
-    if APath = '/api/users/role' then
-      Exit(False);
-    Exit(True);
+    if (APath = '/api/repos') and (AMethod = 'GET') then
+      Exit(CanReadAdministration);
+    Exit(IsRepoManager and (AMethod = 'POST'));
   end;
 
-  if ARole = 'repo_admin' then
+  { 结构化规则快照包含并可回滚用户角色与密码字段。
+    查看时虽然会脱敏，但创建和回滚仍只允许超级管理员。 }
+  if StartsWithPath('/api/permissions/rule-snapshots') then
   begin
-    { 仓库管理员可维护仓库、权限、Hook、备份和生成文件，不能管理平台账号和迁移导入。 }
-    if StartsWithPath('/api/users') or StartsWithPath('/api/groups') or
-       StartsWithPath('/api/migration') or StartsWithPath('/api/takeover') then
-      Exit(False);
-    Exit(IsRepoRole);
+    if AMethod = 'GET' then
+      Exit(CanReadAdministration);
+    Exit((ARole = 'super') and (AMethod = 'POST'));
   end;
 
-  Result := False;
+  if (APath = '/api/permissions/simulate') and (AMethod = 'POST') then
+    Exit(CanReadAdministration);
+  if ((APath = '/api/permissions/rules') or
+      (APath = '/api/permissions/matrix') or
+      (APath = '/api/permissions/quality') or
+      (APath = '/api/permissions/preview') or
+      (APath = '/api/permissions/snapshots') or
+      (APath = '/api/permissions/snapshots/view') or
+      (APath = '/api/permissions/snapshots/rollback-preview')) and
+     (AMethod = 'GET') then
+    Exit(CanReadAdministration);
+
+  if ((APath = '/api/permissions/rules') or
+      (APath = '/api/permissions/rules/delete') or
+      (APath = '/api/permissions/snapshots/rollback') or
+      (APath = '/api/permissions/apply')) and (AMethod = 'POST') then
+    Exit(IsRepoManager);
+
+  if (APath = '/api/audit') and (AMethod = 'GET') then
+    Exit(CanReadAdministration);
+  if (APath = '/api/system/status') and (AMethod = 'GET') then
+    Exit(CanReadAdministration);
 end;
 
 function TLiangServer.RoleInfo(const ARole: string): TJSONObject;
 var
-  CanWrite, CanManageUsers, CanManageGroups, CanManageRepos, CanSetRole, CanMigration: Boolean;
+  CanWrite, CanManageUsers, CanManageGroups, CanManageRepos, CanSetRole,
+  CanMigration: Boolean;
 begin
   CanWrite := (ARole = 'super') or (ARole = 'sysadmin') or (ARole = 'repo_admin');
   CanManageUsers := (ARole = 'super') or (ARole = 'sysadmin');
   CanManageGroups := CanManageUsers;
   CanManageRepos := CanWrite;
   CanSetRole := ARole = 'super';
-  CanMigration := (ARole = 'super') or (ARole = 'sysadmin');
+  CanMigration := ARole = 'super';
 
   Result := TJSONObject.Create;
   Result.Add('role', ARole);
@@ -496,6 +578,9 @@ begin
   Result.Add('canSetRole', CanSetRole);
   Result.Add('canMigration', CanMigration);
   Result.Add('canInitialize', ARole = 'super');
+  Result.Add('canManageRuleSnapshots', ARole = 'super');
+  Result.Add('canEditRawHooks',
+    (ARole = 'super') and FConfig.EnableRawHookEditor);
 end;
 
 function TLiangServer.BrowserIsManagerRole(const ARole: string): Boolean;
@@ -979,7 +1064,7 @@ begin
     SetCodePage(RawContent, CP_NONE, False);
   AResponse.Code := 200;
   AResponse.ContentType := 'application/octet-stream';
-  AResponse.CustomHeaders.Add('Content-Disposition: ' + Disposition);
+  AResponse.CustomHeaders.Values['Content-Disposition'] := Disposition;
   AResponse.Content := string(RawContent);
 end;
 
@@ -1133,7 +1218,7 @@ begin
     Exit;
   end;
 
-  if (APath = '/api/migration/export') and (ARequest.Method = 'GET') then
+  if (APath = '/api/migration/export') and (ARequest.Method = 'POST') then
   begin
     SendOk(AResponse, FStore.ExportData);
     Exit;
@@ -1436,6 +1521,7 @@ begin
         if not Assigned(RepoObj) then
           raise Exception.Create('仓库不存在。');
         DataObj := SvnBackupRepository(FConfig.SvnAdminBin,
+          FConfig.RepoRoot,
           JsonGetStr(RepoObj, 'repoPath', ''),
           FConfig.RepoBackupDir,
           JsonGetStr(RepoObj, 'repoKey', ''));
@@ -1456,6 +1542,7 @@ begin
     try
       AuthzText := SvnRestoreBackup(FConfig.SvnAdminBin,
         FConfig.RepoRoot,
+        FConfig.RepoBackupDir,
         JsonGetStr(Body, 'backupPath', ''),
         JsonGetStr(Body, 'repoKey', ''));
       SendOk(AResponse, FStore.AddRepo(Actor,
@@ -1488,13 +1575,19 @@ begin
 
   if (APath = '/api/repos/hooks/content') and (ARequest.Method = 'GET') then
   begin
+    if not FConfig.EnableRawHookEditor then
+    begin
+      SendError(AResponse, 403,
+        '原始 Hook 在线编辑默认关闭；确有需要时由运维显式启用 enable_raw_hook_editor。');
+      Exit;
+    end;
     RepoObj := FStore.GetRepoById(StrToIntDef(QueryValue(ARequest, 'repoId'), 0));
     try
       if not Assigned(RepoObj) then
         raise Exception.Create('仓库不存在。');
       DataObj := SvnReadHook(JsonGetStr(RepoObj, 'repoPath', ''),
         QueryValue(ARequest, 'hook'),
-        FConfig.BrowserMaxTextBytes);
+        FConfig.RawHookMaxBytes);
       DataObj.Add('repoId', JsonGetInt(RepoObj, 'id', 0));
       DataObj.Add('repoKey', JsonGetStr(RepoObj, 'repoKey', ''));
       SendOk(AResponse, DataObj);
@@ -1506,6 +1599,12 @@ begin
 
   if (APath = '/api/repos/hooks/save') and (ARequest.Method = 'POST') then
   begin
+    if not FConfig.EnableRawHookEditor then
+    begin
+      SendError(AResponse, 403,
+        '原始 Hook 在线编辑默认关闭；请使用经过约束的内置模板。');
+      Exit;
+    end;
     Body := ParseBodyObject(ARequest);
     try
       RepoObj := FStore.GetRepoById(JsonGetInt(Body, 'repoId', 0));
@@ -1515,7 +1614,8 @@ begin
         DataObj := SvnWriteHook(
           JsonGetStr(RepoObj, 'repoPath', ''),
           JsonGetStr(Body, 'hook', ''),
-          JsonGetStr(Body, 'content', ''));
+          JsonGetStr(Body, 'content', ''),
+          FConfig.RawHookMaxBytes);
         FStore.AddAudit(Actor, 'repo.hook_save', 'repo',
           JsonGetStr(RepoObj, 'repoKey', ''), 'success',
           JsonGetStr(DataObj, 'path', ''));
@@ -1581,6 +1681,14 @@ begin
   begin
     Body := ParseBodyObject(ARequest);
     try
+      { Webhook 能主动访问服务器网络，只允许超级管理员配置。
+        仓库管理员仍可使用备注、大小和扩展名等纯本地模板。 }
+      if SameText(JsonGetStr(Body, 'template', ''), 'webhook') and
+         (ActorRole <> 'super') then
+      begin
+        SendError(AResponse, 403, 'Webhook Hook 模板只允许超级管理员配置。');
+        Exit;
+      end;
       RepoObj := FStore.GetRepoById(JsonGetInt(Body, 'repoId', 0));
       try
         if not Assigned(RepoObj) then
@@ -2038,7 +2146,7 @@ begin
 
   if (APath = '/api/permissions/rule-snapshots/view') and (ARequest.Method = 'GET') then
   begin
-    SnapshotObj := FStore.GetRuleSnapshot(StrToIntDef(QueryValue(ARequest, 'id'), 0));
+    SnapshotObj := FStore.GetRuleSnapshotView(StrToIntDef(QueryValue(ARequest, 'id'), 0));
     if not Assigned(SnapshotObj) then
       raise Exception.Create('结构化规则快照不存在。');
     SendOk(AResponse, SnapshotObj);
@@ -2064,7 +2172,7 @@ begin
 
   if (APath = '/api/permissions/snapshots/view') and (ARequest.Method = 'GET') then
   begin
-    SnapshotObj := FStore.GetSnapshot(StrToIntDef(QueryValue(ARequest, 'id'), 0));
+    SnapshotObj := FStore.GetSnapshotView(StrToIntDef(QueryValue(ARequest, 'id'), 0));
     if not Assigned(SnapshotObj) then
       raise Exception.Create('快照不存在。');
     SendOk(AResponse, SnapshotObj);
@@ -2272,7 +2380,6 @@ var
 
 begin
   InitUtf8Runtime;
-  Randomize;
   ConfigFile := 'conf/app.ini';
   ResetAdminPassword := False;
   I := 1;

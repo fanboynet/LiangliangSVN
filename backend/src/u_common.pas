@@ -10,7 +10,7 @@ uses
 
 const
   { 每次交付维护版本都更新这里。前端和系统检查会显示该版本，方便确认服务器是否已升级。 }
-  APP_VERSION = 'v1.2.1';
+  APP_VERSION = 'v1.2.2';
 
 { 本单元放置跨模块通用函数。
   第一版尽量不引入第三方 Pascal 库；Linux 最终链接仍需要发行版的 GNU 工具链和 glibc 开发文件。 }
@@ -34,6 +34,9 @@ procedure JsonSetBool(AObj: TJSONObject; const AName: string; const AValue: Bool
 procedure JsonReplace(AObj: TJSONObject; const AName: string);
 
 function IsSafeKey(const AValue: string; const AMinLen, AMaxLen: Integer): Boolean;
+function PathEntryIsSymbolicLink(const APath: string): Boolean;
+function ResolveManagedChildDirectory(const ARoot, AChildName,
+  ARequestedPath: string; const AMustExist: Boolean): string;
 function NormalizeSvnPath(const APath: string): string;
 function BoolText(const AValue: Boolean): string;
 
@@ -270,6 +273,9 @@ begin
   Result := False;
   if (Length(AValue) < AMinLen) or (Length(AValue) > AMaxLen) then
     Exit;
+  { 单点和双点虽然只含允许字符，但在文件系统中具有目录跳转语义。 }
+  if (AValue = '.') or (AValue = '..') then
+    Exit;
 
   for I := 1 to Length(AValue) do
   begin
@@ -279,6 +285,119 @@ begin
   end;
 
   Result := True;
+end;
+
+function NormalizeDirectoryPath(const APath: string): string;
+begin
+  Result := ExpandFileName(APath);
+  { 保留 Unix 根目录和 Windows 盘符根目录，其他路径统一去掉末尾分隔符，
+    便于后续进行严格的父目录和相等判断。 }
+  while (Length(Result) > 1) and (Result[Length(Result)] in ['/', '\']) do
+  begin
+    {$IFDEF WINDOWS}
+    if (Length(Result) = 3) and (Result[2] = ':') then
+      Break;
+    {$ENDIF}
+    Delete(Result, Length(Result), 1);
+  end;
+end;
+
+function ManagedPathsEqual(const ALeft, ARight: string): Boolean;
+begin
+  {$IFDEF WINDOWS}
+  { Windows 文件名默认不区分大小写。 }
+  Result := SameText(ALeft, ARight);
+  {$ELSE}
+  { Linux 文件名区分大小写，不能用 SameText 放宽边界。 }
+  Result := ALeft = ARight;
+  {$ENDIF}
+end;
+
+function IsFileSystemRootPath(const APath: string): Boolean;
+begin
+  Result := (APath = '/') or (APath = '\');
+  {$IFDEF WINDOWS}
+  Result := Result or
+    ((Length(APath) = 3) and (APath[2] = ':') and
+     (APath[3] in ['/', '\']));
+  {$ENDIF}
+end;
+
+function PathEntryIsSymbolicLink(const APath: string): Boolean;
+var
+  SR: TSearchRec;
+begin
+  Result := False;
+  if Trim(APath) = '' then
+    Exit;
+
+  { FindFirst 在 Linux 上读取目录项本身的 faSymLink 标志，不会把链接目标
+    当成普通目录；因此也能阻止 repo_root/repoKey 指向根目录外。 }
+  if FindFirst(APath, faAnyFile or faSymLink, SR) = 0 then
+  begin
+    try
+      Result := (SR.Attr and faSymLink) <> 0;
+    finally
+      FindClose(SR);
+    end;
+  end;
+end;
+
+function PathEntryExists(const APath: string): Boolean;
+var
+  SR: TSearchRec;
+begin
+  Result := DirectoryExists(APath) or FileExists(APath);
+  if Result then
+    Exit;
+
+  { broken symlink 的目标不存在，但目录项本身仍存在，也必须纳入拒绝范围。 }
+  if FindFirst(APath, faAnyFile or faSymLink, SR) = 0 then
+  begin
+    FindClose(SR);
+    Result := True;
+  end;
+end;
+
+function ResolveManagedChildDirectory(const ARoot, AChildName,
+  ARequestedPath: string; const AMustExist: Boolean): string;
+var
+  RootPath, ExpectedPath, CandidatePath, ParentPath: string;
+begin
+  if Trim(ARoot) = '' then
+    raise Exception.Create('受管目录根路径不能为空。');
+  if not IsSafeKey(AChildName, 1, 255) then
+    raise Exception.Create('受管目录名称包含非法字符或目录跳转标识：' + AChildName);
+
+  RootPath := NormalizeDirectoryPath(ARoot);
+  if IsFileSystemRootPath(RootPath) then
+    raise Exception.Create('受管目录根路径不能直接配置为文件系统根目录：' + RootPath);
+  if PathEntryExists(RootPath) and (not DirectoryExists(RootPath)) then
+    raise Exception.Create('受管目录根路径不是目录：' + RootPath);
+
+  ExpectedPath := NormalizeDirectoryPath(
+    IncludeTrailingPathDelimiter(RootPath) + AChildName);
+  if Trim(ARequestedPath) = '' then
+    CandidatePath := ExpectedPath
+  else
+    CandidatePath := NormalizeDirectoryPath(ARequestedPath);
+
+  { 不能只检查字符串前缀，否则 /var/svn2 会被误判为 /var/svn 的子目录。
+    这里同时要求完整路径相等且父目录正好是配置根目录。 }
+  ParentPath := NormalizeDirectoryPath(ExtractFileDir(CandidatePath));
+  if (not ManagedPathsEqual(CandidatePath, ExpectedPath)) or
+     (not ManagedPathsEqual(ParentPath, RootPath)) then
+    raise Exception.Create('受管目录路径越界，必须是根目录的直属子目录：' +
+      ExpectedPath);
+
+  if PathEntryIsSymbolicLink(CandidatePath) then
+    raise Exception.Create('受管目录不能是符号链接：' + CandidatePath);
+  if PathEntryExists(CandidatePath) and (not DirectoryExists(CandidatePath)) then
+    raise Exception.Create('受管目录路径已被非目录文件占用：' + CandidatePath);
+  if AMustExist and (not DirectoryExists(CandidatePath)) then
+    raise Exception.Create('受管目录不存在：' + CandidatePath);
+
+  Result := CandidatePath;
 end;
 
 function NormalizeSvnPath(const APath: string): string;
