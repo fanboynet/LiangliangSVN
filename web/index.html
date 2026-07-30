@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>LiangliangSVN</title>
-  <link rel="stylesheet" href="/style.css?v=1.2.0" />
+  <link rel="stylesheet" href="/style.css?v=1.2.2" />
 </head>
 <body>
   <main id="loginView" class="login-shell">
@@ -183,7 +183,7 @@
             <button onclick="loadBackups()">刷新</button>
           </div>
           <div class="form-grid" data-perm="canManageRepos">
-            <label>备份路径<input id="restoreBackupPath" placeholder="从下方列表复制备份路径" /></label>
+            <label>备份来源<select id="restoreBackupPath"><option value="">请选择有效备份</option></select></label>
             <label>新仓库标识<input id="restoreRepoKey" placeholder="project-a-restore" /></label>
             <label>显示名<input id="restoreDisplay" placeholder="项目 A 恢复库" /></label>
             <button class="primary" onclick="restoreBackup()">恢复到新仓库</button>
@@ -239,7 +239,7 @@
       <section id="generatedPage" class="page hidden">
         <section class="panel">
           <div class="panel-head">
-            <h3>authz / passwd 预览</h3>
+            <h3>authz / passwd 脱敏预览</h3>
             <div class="actions">
               <button onclick="previewGenerated()">刷新预览</button>
               <button class="danger" data-perm="canManagePermissions" onclick="applyGenerated()">应用生成文件</button>
@@ -247,11 +247,11 @@
           </div>
           <div class="code-grid">
             <label>authz<textarea id="authzPreview" spellcheck="false"></textarea></label>
-            <label>passwd<textarea id="passwdPreview" spellcheck="false"></textarea></label>
+            <label>passwd 脱敏摘要<textarea id="passwdPreview" spellcheck="false"></textarea></label>
           </div>
           <div class="code-grid diff-grid">
             <label>authz diff<textarea id="authzDiffPreview" spellcheck="false"></textarea></label>
-            <label>passwd diff<textarea id="passwdDiffPreview" spellcheck="false"></textarea></label>
+            <label>passwd 脱敏 diff<textarea id="passwdDiffPreview" spellcheck="false"></textarea></label>
           </div>
           <p id="generatedMessage" class="message"></p>
         </section>
@@ -267,7 +267,7 @@
           <div class="panel-head">
             <h3>结构化规则快照</h3>
             <div class="actions">
-              <button data-perm="canManagePermissions" onclick="createRuleSnapshot()">创建快照</button>
+              <button data-perm="canManageRuleSnapshots" onclick="createRuleSnapshot()">创建快照</button>
               <button onclick="loadRuleSnapshots()">刷新快照</button>
             </div>
           </div>
@@ -533,6 +533,6 @@
 
   <div id="modalRoot" class="modal-root hidden"></div>
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=1.2.0"></script>
+  <script src="/app.js?v=1.2.2"></script>
 </body>
 </html>

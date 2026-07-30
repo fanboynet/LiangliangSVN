@@ -665,9 +665,10 @@ begin
 
     if Platform = 'debian' then
     begin
-      PackageList := 'subversion';
+      { 即使不安装 Apache 服务，平台创建/重置 SVN 密码也需要 htpasswd。 }
+      PackageList := 'subversion apache2-utils';
       if Mode = 'apache_http' then
-        PackageList := PackageList + ' apache2 apache2-utils libapache2-mod-svn';
+        PackageList := PackageList + ' apache2 libapache2-mod-svn';
       if (Mode = 'apache_http') and (ProtocolName = 'https') then
         PackageList := PackageList + ' openssl';
       Lines.Add('export DEBIAN_FRONTEND=noninteractive');
@@ -677,9 +678,9 @@ begin
     end
     else if Platform = 'rhel' then
     begin
-      PackageList := 'subversion';
+      PackageList := 'subversion httpd-tools';
       if Mode = 'apache_http' then
-        PackageList := PackageList + ' httpd mod_dav_svn httpd-tools';
+        PackageList := PackageList + ' httpd mod_dav_svn';
       if (Mode = 'apache_http') and (ProtocolName = 'https') then
         PackageList := PackageList + ' mod_ssl openssl';
       if ConfigureSelinux and (Mode = 'apache_http') then
@@ -692,9 +693,9 @@ begin
     end
     else
     begin
-      PackageList := 'subversion';
+      PackageList := 'subversion apache2-utils';
       if Mode = 'apache_http' then
-        PackageList := PackageList + ' apache2 apache2-utils apache2-mod_dav_svn';
+        PackageList := PackageList + ' apache2 apache2-mod_dav_svn';
       if (Mode = 'apache_http') and (ProtocolName = 'https') then
         PackageList := PackageList + ' openssl';
       if UpdatePackageIndex then
@@ -965,6 +966,7 @@ begin
     Lines.Add('echo "[8/8] 验证安装结果"');
     Lines.Add('svn --version --quiet');
     Lines.Add('svnadmin --version --quiet');
+    Lines.Add('command -v htpasswd >/dev/null 2>&1 || { echo "错误：找不到 htpasswd，无法生成 bcrypt 密码。" >&2; exit 1; }');
     if Mode = 'apache_http' then
     begin
       if ProtocolName = 'https' then
@@ -1179,6 +1181,7 @@ begin
     Result.Add('svnAdminBin', 'svnadmin.exe');
     Result.Add('svnLookBin', 'svnlook.exe');
     Result.Add('svnAuthzBin', 'svnauthz.exe');
+    Result.Add('htpasswdBin', 'htpasswd.exe');
   end
   else
   begin
@@ -1186,6 +1189,7 @@ begin
     Result.Add('svnAdminBin', '/usr/bin/svnadmin');
     Result.Add('svnLookBin', '/usr/bin/svnlook');
     Result.Add('svnAuthzBin', '/usr/bin/svnauthz');
+    Result.Add('htpasswdBin', '/usr/bin/htpasswd');
   end;
   Result.Add('publicBaseUrl', PublicUrl);
   if Platform = 'windows' then
@@ -1201,6 +1205,10 @@ begin
     Result.Add('repoChmod', 'ug+rwX,o-rwx');
   end;
   Result.Add('enableAuthzValidate', Platform <> 'windows');
+  Result.Add('htpasswdBcryptCost', 12);
+  Result.Add('cookieSecure', True);
+  Result.Add('enableRawHookEditor', False);
+  Result.Add('rawHookMaxBytes', 256 * 1024);
   Result.Add('enableApacheReload', Mode = 'apache_http');
   Result.Add('apacheReloadBin', '/usr/bin/systemctl');
   Result.Add('apacheReloadArgs', 'reload ' + ReloadService);
@@ -1461,6 +1469,9 @@ begin
       Ini.WriteString('svn', 'svnadmin_bin', JsonGetStr(Recommended, 'svnAdminBin', ''));
       Ini.WriteString('svn', 'svnlook_bin', JsonGetStr(Recommended, 'svnLookBin', ''));
       Ini.WriteString('svn', 'svnauthz_bin', JsonGetStr(Recommended, 'svnAuthzBin', ''));
+      Ini.WriteString('svn', 'htpasswd_bin', JsonGetStr(Recommended, 'htpasswdBin', ''));
+      Ini.WriteInteger('svn', 'htpasswd_bcrypt_cost',
+        JsonGetInt(Recommended, 'htpasswdBcryptCost', 12));
       Ini.WriteString('svn', 'authz_output_path', JsonGetStr(Recommended, 'authzPath', ''));
       Ini.WriteString('svn', 'passwd_output_path', JsonGetStr(Recommended, 'passwdPath', ''));
       Ini.WriteString('svn', 'public_base_url', JsonGetStr(Recommended, 'publicBaseUrl', ''));
@@ -1468,6 +1479,12 @@ begin
       Ini.WriteString('svn', 'repo_group', JsonGetStr(Recommended, 'repoGroup', ''));
       Ini.WriteString('svn', 'repo_chmod', JsonGetStr(Recommended, 'repoChmod', ''));
       Ini.WriteBool('svn', 'enable_authz_validate', JsonGetBool(Recommended, 'enableAuthzValidate', True));
+      Ini.WriteBool('security', 'cookie_secure',
+        JsonGetBool(Recommended, 'cookieSecure', True));
+      Ini.WriteBool('security', 'enable_raw_hook_editor',
+        JsonGetBool(Recommended, 'enableRawHookEditor', False));
+      Ini.WriteInteger('security', 'raw_hook_max_bytes',
+        JsonGetInt(Recommended, 'rawHookMaxBytes', 256 * 1024));
       Ini.WriteBool('apache', 'enable_reload', JsonGetBool(Recommended, 'enableApacheReload', False));
       Ini.WriteString('apache', 'reload_bin', JsonGetStr(Recommended, 'apacheReloadBin', '/usr/bin/systemctl'));
       Ini.WriteString('apache', 'reload_args', JsonGetStr(Recommended, 'apacheReloadArgs', 'reload apache2'));
@@ -1482,6 +1499,9 @@ begin
     FConfig.SvnAdminBin := JsonGetStr(Recommended, 'svnAdminBin', FConfig.SvnAdminBin);
     FConfig.SvnLookBin := JsonGetStr(Recommended, 'svnLookBin', FConfig.SvnLookBin);
     FConfig.SvnAuthzBin := JsonGetStr(Recommended, 'svnAuthzBin', FConfig.SvnAuthzBin);
+    FConfig.HtpasswdBin := JsonGetStr(Recommended, 'htpasswdBin', FConfig.HtpasswdBin);
+    FConfig.HtpasswdBcryptCost := JsonGetInt(Recommended,
+      'htpasswdBcryptCost', FConfig.HtpasswdBcryptCost);
     FConfig.AuthzOutputPath := JsonGetStr(Recommended, 'authzPath', FConfig.AuthzOutputPath);
     FConfig.PasswdOutputPath := JsonGetStr(Recommended, 'passwdPath', FConfig.PasswdOutputPath);
     FConfig.SvnPublicBaseUrl := JsonGetStr(Recommended, 'publicBaseUrl', FConfig.SvnPublicBaseUrl);
@@ -1489,6 +1509,12 @@ begin
     FConfig.RepoGroup := JsonGetStr(Recommended, 'repoGroup', FConfig.RepoGroup);
     FConfig.RepoChmod := JsonGetStr(Recommended, 'repoChmod', FConfig.RepoChmod);
     FConfig.EnableAuthzValidate := JsonGetBool(Recommended, 'enableAuthzValidate', FConfig.EnableAuthzValidate);
+    FConfig.CookieSecure := JsonGetBool(Recommended, 'cookieSecure',
+      FConfig.CookieSecure);
+    FConfig.EnableRawHookEditor := JsonGetBool(Recommended,
+      'enableRawHookEditor', FConfig.EnableRawHookEditor);
+    FConfig.RawHookMaxBytes := JsonGetInt(Recommended, 'rawHookMaxBytes',
+      FConfig.RawHookMaxBytes);
     FConfig.EnableApacheReload := JsonGetBool(Recommended, 'enableApacheReload', FConfig.EnableApacheReload);
     FConfig.ApacheReloadBin := JsonGetStr(Recommended, 'apacheReloadBin', FConfig.ApacheReloadBin);
     FConfig.ApacheReloadArgs := JsonGetStr(Recommended, 'apacheReloadArgs', FConfig.ApacheReloadArgs);

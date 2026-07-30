@@ -32,13 +32,16 @@ function SvnPathDiff(const ASvnLookBin, ARepoPath, APath, ARevision: string; con
 function SvnBlame(const ASvnBin, ARepoPath, APath, ARevision: string; const AMaxLines: Integer): TJSONObject;
 function SvnCreateRepository(const ASvnAdminBin, ARepoRoot, ARepoKey, ARepoPath: string): string;
 function SvnFixRepositoryPermissions(const ARepoPath, AOwner, AGroup, AChmodSpec: string): string;
-function SvnBackupRepository(const ASvnAdminBin, ARepoPath, ABackupRoot, ARepoKey: string): TJSONObject;
-function SvnRestoreBackup(const ASvnAdminBin, ARepoRoot, ABackupPath, ARepoKey: string): string;
+function SvnBackupRepository(const ASvnAdminBin, ARepoRoot, ARepoPath,
+  ABackupRoot, ARepoKey: string): TJSONObject;
+function SvnRestoreBackup(const ASvnAdminBin, ARepoRoot, ABackupRoot,
+  ABackupPath, ARepoKey: string): string;
 function SvnListBackups(const ABackupRoot: string): TJSONArray;
 function SvnApplyHookTemplate(const ARepoPath, ATemplate, AParam: string): string;
 function SvnHookStatus(const ARepoPath: string): TJSONObject;
 function SvnReadHook(const ARepoPath, AHookName: string; const AMaxBytes: Integer): TJSONObject;
-function SvnWriteHook(const ARepoPath, AHookName, AContent: string): TJSONObject;
+function SvnWriteHook(const ARepoPath, AHookName, AContent: string;
+  const AMaxBytes: Integer): TJSONObject;
 function SvnDisableHook(const ARepoPath, AHookName: string): TJSONObject;
 function SvnDeleteHook(const ARepoPath, AHookName: string): TJSONObject;
 
@@ -53,12 +56,27 @@ type
     Encoding: string;
   end;
 
+procedure EnsureRepositoryPathSafe(const ARepoPath: string);
+begin
+  if not DirectoryExists(ARepoPath) then
+    raise Exception.Create('仓库路径不存在：' + ARepoPath);
+  if PathEntryIsSymbolicLink(ARepoPath) then
+    raise Exception.Create('仓库路径不能是符号链接：' + ARepoPath);
+  { SVN 的关键目录也不能被替换为指向仓库外的符号链接。 }
+  if (not FileExists(IncludeTrailingPathDelimiter(ARepoPath) + 'format')) or
+     PathEntryIsSymbolicLink(IncludeTrailingPathDelimiter(ARepoPath) + 'format') or
+     (not DirectoryExists(IncludeTrailingPathDelimiter(ARepoPath) + 'db')) or
+     PathEntryIsSymbolicLink(IncludeTrailingPathDelimiter(ARepoPath) + 'db') or
+     (not DirectoryExists(IncludeTrailingPathDelimiter(ARepoPath) + 'conf')) or
+     PathEntryIsSymbolicLink(IncludeTrailingPathDelimiter(ARepoPath) + 'conf') then
+    raise Exception.Create('仓库结构不完整或包含不安全的关键符号链接：' + ARepoPath);
+end;
+
 procedure EnsureSvnLookReady(const ASvnLookBin, ARepoPath: string);
 begin
   if not CommandExists(ASvnLookBin) then
-    raise Exception.Create('找不到 svnlook 命令：' + ASvnLookBin);
-  if not DirectoryExists(ARepoPath) then
-    raise Exception.Create('仓库路径不存在：' + ARepoPath);
+    raise Exception.Create('找不到 SVN 命令：' + ASvnLookBin);
+  EnsureRepositoryPathSafe(ARepoPath);
 end;
 
 procedure EnsureCommandOk(const AResult: TCommandResult; const AAction: string);
@@ -1109,8 +1127,7 @@ begin
     该接口只用于已通过权限校验的单个文件，并限制返回行数，避免超大文件拖慢页面。 }
   if not CommandExists(ASvnBin) then
     raise Exception.Create('找不到 svn 命令：' + ASvnBin);
-  if not DirectoryExists(ARepoPath) then
-    raise Exception.Create('仓库路径不存在：' + ARepoPath);
+  EnsureRepositoryPathSafe(ARepoPath);
 
   MaxLinesValue := AMaxLines;
   if MaxLinesValue <= 0 then
@@ -1166,7 +1183,7 @@ end;
 
 function SvnCreateRepository(const ASvnAdminBin, ARepoRoot, ARepoKey, ARepoPath: string): string;
 var
-  RootPath, TargetPath: string;
+  TargetPath: string;
   Args: TStringList;
   R: TCommandResult;
 begin
@@ -1177,13 +1194,8 @@ begin
   if not DirectoryExists(ARepoRoot) then
     raise Exception.Create('仓库根目录不存在：' + ARepoRoot);
 
-  RootPath := IncludeTrailingPathDelimiter(ExpandFileName(ARepoRoot));
-  if Trim(ARepoPath) <> '' then
-    TargetPath := ExpandFileName(ARepoPath)
-  else
-    TargetPath := ExpandFileName(RootPath + ARepoKey);
-  if Pos(RootPath, TargetPath) <> 1 then
-    raise Exception.Create('仓库路径越界：' + TargetPath + '，必须位于 repo_root：' + RootPath);
+  TargetPath := ResolveManagedChildDirectory(ARepoRoot, ARepoKey,
+    ARepoPath, False);
   if DirectoryExists(TargetPath) then
     raise Exception.Create('目标仓库目录已经存在：' + TargetPath);
 
@@ -1197,6 +1209,10 @@ begin
     Args.Free;
   end;
 
+  { 创建完成后再次验证目录项和标准仓库结构，避免异常命令或并发替换。 }
+  TargetPath := ResolveManagedChildDirectory(ARepoRoot, ARepoKey,
+    TargetPath, True);
+  EnsureSvnLookReady(ASvnAdminBin, TargetPath);
   Result := TargetPath;
 end;
 
@@ -1210,6 +1226,8 @@ begin
   Result := '';
   if not DirectoryExists(ARepoPath) then
     raise Exception.Create('仓库路径不存在，无法修正权限：' + ARepoPath);
+  if PathEntryIsSymbolicLink(ARepoPath) then
+    raise Exception.Create('仓库路径为符号链接，拒绝递归修改属主或权限：' + ARepoPath);
 
   OwnerText := Trim(AOwner);
   GroupText := Trim(AGroup);
@@ -1245,25 +1263,31 @@ begin
   Result := MessageText;
 end;
 
-function SvnBackupRepository(const ASvnAdminBin, ARepoPath, ABackupRoot, ARepoKey: string): TJSONObject;
+function SvnBackupRepository(const ASvnAdminBin, ARepoRoot, ARepoPath,
+  ABackupRoot, ARepoKey: string): TJSONObject;
 var
-  TargetPath: string;
+  SourcePath, TargetPath, BackupName: string;
   Args: TStringList;
   R: TCommandResult;
 begin
   if not CommandExists(ASvnAdminBin) then
     raise Exception.Create('找不到 svnadmin 命令：' + ASvnAdminBin);
-  if not DirectoryExists(ARepoPath) then
-    raise Exception.Create('仓库路径不存在：' + ARepoPath);
+  if not IsSafeKey(ARepoKey, 2, 100) then
+    raise Exception.Create('仓库标识不合法。');
+  SourcePath := ResolveManagedChildDirectory(ARepoRoot, ARepoKey,
+    ARepoPath, True);
+  EnsureSvnLookReady(ASvnAdminBin, SourcePath);
 
   EnsureDirExists(ABackupRoot);
-  TargetPath := IncludeTrailingPathDelimiter(ABackupRoot) +
-    ARepoKey + '-' + FormatDateTime('yyyymmddhhnnss', Now);
+  BackupName := ARepoKey + '-' + FormatDateTime('yyyymmddhhnnsszzz', Now);
+  TargetPath := ResolveManagedChildDirectory(ABackupRoot, BackupName, '', False);
+  if DirectoryExists(TargetPath) then
+    raise Exception.Create('同名备份目录已经存在，请稍后重试：' + TargetPath);
 
   Args := TStringList.Create;
   try
     Args.Add('hotcopy');
-    Args.Add(ARepoPath);
+    Args.Add(SourcePath);
     Args.Add(TargetPath);
     R := RunSvnLook(ASvnAdminBin, Args);
     EnsureCommandOk(R, '备份 SVN 仓库');
@@ -1271,36 +1295,45 @@ begin
     Args.Free;
   end;
 
+  TargetPath := ResolveManagedChildDirectory(ABackupRoot, BackupName,
+    TargetPath, True);
+  EnsureSvnLookReady(ASvnAdminBin, TargetPath);
+
   Result := TJSONObject.Create;
   Result.Add('backupPath', TargetPath);
   Result.Add('repoKey', ARepoKey);
   Result.Add('createdAt', AppNowText);
 end;
 
-function SvnRestoreBackup(const ASvnAdminBin, ARepoRoot, ABackupPath, ARepoKey: string): string;
+function SvnRestoreBackup(const ASvnAdminBin, ARepoRoot, ABackupRoot,
+  ABackupPath, ARepoKey: string): string;
 var
-  RootPath, TargetPath: string;
+  BackupName, SourcePath, TargetPath: string;
   Args: TStringList;
   R: TCommandResult;
 begin
   if not CommandExists(ASvnAdminBin) then
     raise Exception.Create('找不到 svnadmin 命令：' + ASvnAdminBin);
-  if not DirectoryExists(ABackupPath) then
-    raise Exception.Create('备份路径不存在：' + ABackupPath);
   if not IsSafeKey(ARepoKey, 2, 100) then
     raise Exception.Create('仓库标识只能包含字母、数字、点、下划线和短横线，长度 2-100。');
 
-  RootPath := IncludeTrailingPathDelimiter(ExpandFileName(ARepoRoot));
-  TargetPath := ExpandFileName(RootPath + ARepoKey);
-  if Pos(RootPath, TargetPath) <> 1 then
-    raise Exception.Create('恢复目标路径越界：' + TargetPath);
+  BackupName := ExtractFileName(ExcludeTrailingPathDelimiter(
+    ExpandFileName(ABackupPath)));
+  if not IsSafeKey(BackupName, 1, 255) then
+    raise Exception.Create('备份目录名称不合法。');
+  { 恢复源只能是 repo_backup_dir 下列表返回的直属目录，不能提交任意本机路径。 }
+  SourcePath := ResolveManagedChildDirectory(ABackupRoot, BackupName,
+    ABackupPath, True);
+  EnsureSvnLookReady(ASvnAdminBin, SourcePath);
+
+  TargetPath := ResolveManagedChildDirectory(ARepoRoot, ARepoKey, '', False);
   if DirectoryExists(TargetPath) then
     raise Exception.Create('恢复目标已经存在：' + TargetPath);
 
   Args := TStringList.Create;
   try
     Args.Add('hotcopy');
-    Args.Add(ABackupPath);
+    Args.Add(SourcePath);
     Args.Add(TargetPath);
     R := RunSvnLook(ASvnAdminBin, Args);
     EnsureCommandOk(R, '恢复 SVN 仓库');
@@ -1308,6 +1341,9 @@ begin
     Args.Free;
   end;
 
+  TargetPath := ResolveManagedChildDirectory(ARepoRoot, ARepoKey,
+    TargetPath, True);
+  EnsureSvnLookReady(ASvnAdminBin, TargetPath);
   Result := TargetPath;
 end;
 
@@ -1315,6 +1351,7 @@ function SvnListBackups(const ABackupRoot: string): TJSONArray;
 var
   SR: TSearchRec;
   Obj: TJSONObject;
+  SafePath: string;
 begin
   Result := TJSONArray.Create;
   if not DirectoryExists(ABackupRoot) then
@@ -1328,9 +1365,21 @@ begin
           Continue;
         if (SR.Attr and faDirectory) = 0 then
           Continue;
+        if (SR.Attr and faSymLink) <> 0 then
+          Continue;
+        if not IsSafeKey(SR.Name, 1, 255) then
+          Continue;
+        try
+          { 列表只返回根目录直属、非符号链接且结构完整的 hotcopy。 }
+          SafePath := ResolveManagedChildDirectory(ABackupRoot,
+            SR.Name, IncludeTrailingPathDelimiter(ABackupRoot) + SR.Name, True);
+          EnsureRepositoryPathSafe(SafePath);
+        except
+          Continue;
+        end;
         Obj := TJSONObject.Create;
         Obj.Add('name', SR.Name);
-        Obj.Add('path', IncludeTrailingPathDelimiter(ABackupRoot) + SR.Name);
+        Obj.Add('path', SafePath);
         Obj.Add('modifiedAt', FormatDateTime('yyyy"-"mm"-"dd"T"hh":"nn":"ss', FileDateToDateTime(SR.Time)));
         Result.Add(Obj);
       until FindNext(SR) <> 0;
@@ -1342,9 +1391,45 @@ end;
 
 function SafeShellValue(const AValue: string): string;
 begin
-  if (Pos('''', AValue) > 0) or (Pos(#10, AValue) > 0) or (Pos(#13, AValue) > 0) then
+  if (Pos('''', AValue) > 0) or (Pos(#0, AValue) > 0) or
+     (Pos(#10, AValue) > 0) or (Pos(#13, AValue) > 0) then
     raise Exception.Create('Hook 参数包含非法字符。');
   Result := AValue;
+end;
+
+function NormalizeBlockedExtensionList(const AValue: string): string;
+var
+  Parts: TStringList;
+  I, J: Integer;
+  Item: string;
+begin
+  Result := '';
+  Parts := TStringList.Create;
+  try
+    { 扩展名会进入可执行 Hook，必须使用正向字符白名单。
+      仅拒绝引号或换行仍挡不住双引号中的 $()、反引号和变量展开。 }
+    ExtractStrings([',', ';', ' ', #9], [], PChar(Trim(AValue)), Parts);
+    if (Parts.Count < 1) or (Parts.Count > 50) then
+      raise Exception.Create('禁止扩展名必须填写 1 到 50 项。');
+
+    for I := 0 to Parts.Count - 1 do
+    begin
+      Item := Trim(Parts[I]);
+      while (Item <> '') and (Item[1] = '.') do
+        Delete(Item, 1, 1);
+      if (Length(Item) < 1) or (Length(Item) > 32) then
+        raise Exception.Create('每个禁止扩展名长度必须为 1 到 32 个字符。');
+      for J := 1 to Length(Item) do
+        if not (Item[J] in ['a'..'z', 'A'..'Z', '0'..'9', '_', '-', '+']) then
+          raise Exception.Create('禁止扩展名只能包含字母、数字、下划线、短横线和加号。');
+
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + LowerCase(Item);
+    end;
+  finally
+    Parts.Free;
+  end;
 end;
 
 function NormalizeHookName(const AHookName: string): string;
@@ -1355,8 +1440,20 @@ begin
 end;
 
 function HookFilePath(const ARepoPath, AHookName: string): string;
+var
+  HookDir: string;
 begin
-  Result := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks' + DirectorySeparator + NormalizeHookName(AHookName);
+  EnsureRepositoryPathSafe(ARepoPath);
+  HookDir := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks';
+  if not DirectoryExists(HookDir) then
+    raise Exception.Create('仓库 hooks 目录不存在：' + HookDir);
+  if PathEntryIsSymbolicLink(HookDir) then
+    raise Exception.Create('仓库 hooks 目录不能是符号链接：' + HookDir);
+
+  Result := IncludeTrailingPathDelimiter(HookDir) + NormalizeHookName(AHookName);
+  { 已存在的 Hook 本身也不能是符号链接，否则写入会覆盖仓库外文件。 }
+  if PathEntryIsSymbolicLink(Result) then
+    raise Exception.Create('Hook 文件不能是符号链接：' + Result);
 end;
 
 function HookExecutable(const AHookPath: string): Boolean;
@@ -1371,10 +1468,20 @@ end;
 
 function HookShebangOk(const AHookPath: string): Boolean;
 var
-  Text: string;
+  Stream: TFileStream;
+  Prefix: array[0..1] of AnsiChar;
 begin
-  Text := ReadTextFileUtf8(AHookPath);
-  Result := Copy(Text, 1, 2) = '#!';
+  Result := False;
+  if not FileExists(AHookPath) then
+    Exit;
+  Stream := TFileStream.Create(AHookPath, fmOpenRead or fmShareDenyNone);
+  try
+    if Stream.Read(Prefix[0], SizeOf(Prefix)) <> SizeOf(Prefix) then
+      Exit;
+    Result := (Prefix[0] = '#') and (Prefix[1] = '!');
+  finally
+    Stream.Free;
+  end;
 end;
 
 function BuildOneHookStatus(const ARepoPath, AHookName: string): TJSONObject;
@@ -1391,6 +1498,10 @@ var
     begin
       try
         repeat
+          if (SR.Attr and faDirectory) <> 0 then
+            Continue;
+          if (SR.Attr and faSymLink) <> 0 then
+            Continue;
           Item := TJSONObject.Create;
           Item.Add('name', SR.Name);
           Item.Add('path', IncludeTrailingPathDelimiter(HookDir) + SR.Name);
@@ -1485,9 +1596,61 @@ begin
     Result.Add('content', '');
 end;
 
-function SvnWriteHook(const ARepoPath, AHookName, AContent: string): TJSONObject;
+function NormalizeAndValidateHookContent(const AContent: string;
+  const AMaxBytes: Integer): string;
 var
-  HookPath: string;
+  I, LineStart, NewLinePos, EffectiveMaxBytes: Integer;
+  Shebang: string;
+  Raw: RawByteString;
+begin
+  EffectiveMaxBytes := AMaxBytes;
+  if (EffectiveMaxBytes < 1024) or (EffectiveMaxBytes > 1024 * 1024) then
+    EffectiveMaxBytes := 256 * 1024;
+
+  if Pos(#0, AContent) > 0 then
+    raise Exception.Create('Hook 内容不能包含 NUL 字节。');
+
+  { Linux Hook 统一使用 LF，避免 Windows CRLF 或单独 CR 导致解释器路径异常。 }
+  Result := StringReplace(AContent, #13#10, #10, [rfReplaceAll]);
+  Result := StringReplace(Result, #13, #10, [rfReplaceAll]);
+  if Result = '' then
+    raise Exception.Create('Hook 内容不能为空。');
+
+  NewLinePos := Pos(#10, Result);
+  if NewLinePos > 0 then
+    Shebang := Copy(Result, 1, NewLinePos - 1)
+  else
+    Shebang := Result;
+  if (Length(Shebang) < 3) or (Copy(Shebang, 1, 2) <> '#!') or
+     (Shebang[3] <> '/') then
+    raise Exception.Create('Hook 第一行必须是使用绝对解释器路径的 shebang，例如 #!/usr/bin/env bash。');
+  if Length(Shebang) > 255 then
+    raise Exception.Create('Hook shebang 超过 255 字符。');
+
+  LineStart := 1;
+  for I := 1 to Length(Result) do
+  begin
+    if Result[I] <> #10 then
+      Continue;
+    if I - LineStart > 16384 then
+      raise Exception.Create('Hook 单行内容不能超过 16384 字符。');
+    LineStart := I + 1;
+  end;
+  if Length(Result) - LineStart + 1 > 16384 then
+    raise Exception.Create('Hook 单行内容不能超过 16384 字符。');
+
+  if Result[Length(Result)] <> #10 then
+    Result := Result + #10;
+  Raw := RawByteString(EnsureUtf8String(Result));
+  if Length(Raw) > EffectiveMaxBytes then
+    raise Exception.Create('Hook 内容超过允许上限：' +
+      IntToStr(EffectiveMaxBytes) + ' 字节。');
+end;
+
+function SvnWriteHook(const ARepoPath, AHookName, AContent: string;
+  const AMaxBytes: Integer): TJSONObject;
+var
+  HookPath, SafeContent: string;
   SizeValue: Int64;
   SR: TSearchRec;
 begin
@@ -1495,7 +1658,8 @@ begin
     raise Exception.Create('仓库路径不存在：' + ARepoPath);
 
   HookPath := HookFilePath(ARepoPath, AHookName);
-  WriteTextFileUtf8(HookPath, AContent);
+  SafeContent := NormalizeAndValidateHookContent(AContent, AMaxBytes);
+  WriteTextFileUtf8(HookPath, SafeContent);
 
   {$IFDEF UNIX}
   { Hook 文件必须保持可执行权限，否则 SVN 服务端不会调用该脚本。 }
@@ -1563,13 +1727,14 @@ end;
 function SvnApplyHookTemplate(const ARepoPath, ATemplate, AParam: string): string;
 var
   HookPath, Content: string;
+  WriteResult: TJSONObject;
 begin
   if not DirectoryExists(ARepoPath) then
     raise Exception.Create('仓库路径不存在：' + ARepoPath);
 
   if ATemplate = 'require-log' then
   begin
-    HookPath := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks/pre-commit';
+    HookPath := HookFilePath(ARepoPath, 'pre-commit');
     Content :=
       '#!/usr/bin/env bash' + LineEnding +
       'REPOS="$1"' + LineEnding +
@@ -1583,7 +1748,7 @@ begin
   end
   else if ATemplate = 'max-size' then
   begin
-    HookPath := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks/pre-commit';
+    HookPath := HookFilePath(ARepoPath, 'pre-commit');
     Content :=
       '#!/usr/bin/env bash' + LineEnding +
       'REPOS="$1"' + LineEnding +
@@ -1602,12 +1767,12 @@ begin
   end
   else if ATemplate = 'block-extensions' then
   begin
-    HookPath := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks/pre-commit';
+    HookPath := HookFilePath(ARepoPath, 'pre-commit');
     Content :=
       '#!/usr/bin/env bash' + LineEnding +
       'REPOS="$1"' + LineEnding +
       'TXN="$2"' + LineEnding +
-      'BLOCK_EXT="' + SafeShellValue(AParam) + '"' + LineEnding +
+      'BLOCK_EXT="' + NormalizeBlockedExtensionList(AParam) + '"' + LineEnding +
       'svnlook changed -t "$TXN" "$REPOS" | while read action path; do' + LineEnding +
       '  for ext in $(echo "$BLOCK_EXT" | tr "," " "); do' + LineEnding +
       '    case "$path" in *.$ext)' + LineEnding +
@@ -1620,7 +1785,7 @@ begin
   end
   else if ATemplate = 'webhook' then
   begin
-    HookPath := IncludeTrailingPathDelimiter(ARepoPath) + 'hooks/post-commit';
+    HookPath := HookFilePath(ARepoPath, 'post-commit');
     Content :=
       '#!/usr/bin/env bash' + LineEnding +
       'REPOS="$1"' + LineEnding +
@@ -1635,11 +1800,13 @@ begin
   else
     raise Exception.Create('未知 Hook 模板：' + ATemplate);
 
-  WriteTextFileUtf8(HookPath, Content);
-  {$IFDEF UNIX}
-  fpchmod(HookPath, &755);
-  {$ENDIF}
-  Result := HookPath;
+  WriteResult := SvnWriteHook(ARepoPath, ExtractFileName(HookPath), Content,
+    256 * 1024);
+  try
+    Result := JsonGetStr(WriteResult, 'path', HookPath);
+  finally
+    WriteResult.Free;
+  end;
 end;
 
 end.

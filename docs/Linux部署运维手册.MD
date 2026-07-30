@@ -17,19 +17,19 @@ Debian/Ubuntu：
 
 ```bash
 sudo apt update
-sudo apt install -y fpc build-essential binutils libc6-dev libsqlite3-dev sqlite3 subversion curl ca-certificates
+sudo apt install -y fpc build-essential binutils libc6-dev libsqlite3-dev sqlite3 subversion curl ca-certificates apache2-utils
 ```
 
 RHEL/CentOS/Rocky：
 
 ```bash
-sudo dnf install -y fpc gcc binutils glibc-devel sqlite-devel sqlite subversion curl ca-certificates
+sudo dnf install -y fpc gcc binutils glibc-devel sqlite-devel sqlite subversion curl ca-certificates httpd-tools
 ```
 
 openSUSE/SLES：
 
 ```bash
-sudo zypper --non-interactive install fpc gcc binutils glibc-devel sqlite3-devel sqlite3 subversion curl ca-certificates
+sudo zypper --non-interactive install fpc gcc binutils glibc-devel sqlite3-devel sqlite3 subversion curl ca-certificates apache2-utils
 ```
 
 最小依赖：
@@ -38,6 +38,7 @@ sudo zypper --non-interactive install fpc gcc binutils glibc-devel sqlite3-devel
 - `gcc/binutils/glibc 开发包`：提供 Linux 最终链接所需的 `ld`、`crti.o/crtn.o` 和 `crtbegin.o/crtend.o`。
 - SQLite3 开发/运行库：运行 SQLite 存储。
 - `subversion`：提供 `svnadmin/svnlook/svn/svnauthz`。其中仓库创建依赖 `svnadmin`，仓库浏览依赖 `svnlook`，Blame 依赖官方 `svn` 客户端。
+- `apache2-utils/httpd-tools`：提供 `htpasswd`，平台新增和重置 SVN 用户密码时用它生成 bcrypt。
 - `curl`：供 `start.sh` 做 HTTP 健康检查。
 
 ## 2.1 安装官方最新版 svnauthz
@@ -128,7 +129,7 @@ conf/app.ini
 
 ```ini
 [server]
-host=0.0.0.0
+host=127.0.0.1
 port=8080
 
 [database]
@@ -139,6 +140,9 @@ sqlite_path=data/liangliangsvn.db
 login_fail_limit=5
 login_lock_minutes=10
 session_timeout_minutes=120
+cookie_secure=1
+enable_raw_hook_editor=0
+raw_hook_max_bytes=262144
 
 [initializer]
 enable_execute=0
@@ -147,13 +151,16 @@ bash_bin=/usr/bin/bash
 max_log_bytes=524288
 
 [svn]
-repo_root=/var/svn/repos
+repo_root=/var/svn
 authz_output_path=data/generated/liangliangsvn.authz
 passwd_output_path=data/generated/liangliangsvn.passwd
 svnadmin_bin=/usr/bin/svnadmin
 svnlook_bin=/usr/bin/svnlook
 svn_bin=/usr/bin/svn
 svnauthz_bin=/usr/bin/svnauthz
+htpasswd_bin=/usr/bin/htpasswd
+htpasswd_bcrypt_cost=12
+enable_authz_validate=1
 public_base_url=https://svn.example.com/svn
 repo_owner=apache
 repo_group=apache
@@ -342,3 +349,29 @@ location / {
 - SVN 仓库 hotcopy 备份目录是否有独立磁盘空间。
 - 随机抽查普通用户，确认只能看到已授权仓库和路径，直接访问管理 API 返回 HTTP `403`。
 - 调整 `session_timeout_minutes` 后执行 `bash restart.sh`，并确认旧会话返回 HTTP `401`。
+
+## 9. v1.2.2 生产安全基线
+
+生产环境建议保持以下配置：
+
+```ini
+[server]
+host=127.0.0.1
+
+[svn]
+htpasswd_bin=/usr/bin/htpasswd
+htpasswd_bcrypt_cost=12
+enable_authz_validate=1
+
+[security]
+cookie_secure=1
+enable_raw_hook_editor=0
+raw_hook_max_bytes=262144
+```
+
+- 由 Apache/Nginx 在同机反向代理 `127.0.0.1:8080`，对外只提供 HTTPS。
+- 不要为了远程访问直接把 `host` 改成 `0.0.0.0`；确有跨机代理需求时，应配合内网防火墙和 TLS。
+- `cookie_secure=1` 时浏览器只通过 HTTPS 发送登录 Cookie，这是预期行为。
+- `enable_authz_validate=1` 时，`svnauthz` 缺失或校验失败会阻止覆盖 authz，而不是降级跳过。
+- 原始 Hook 内容等价于服务端代码执行能力。保持编辑器关闭，日常只使用受约束模板；临时开启后应在维护结束立即关闭并重启。
+- 新增或接管仓库必须位于 `repo_root` 的直属子目录；恢复只能选择页面列出的 `repo_backup_dir` 直属备份。

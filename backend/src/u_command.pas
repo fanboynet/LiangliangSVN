@@ -30,6 +30,8 @@ type
   end;
 
 function RunCommand(const AExe: string; const AArgs: array of string): TCommandResult;
+function RunCommandWithInput(const AExe: string; const AArgs: array of string;
+  const AInput: RawByteString): TCommandResult;
 function RunCommandRaw(const AExe: string; const AArgs: array of string): TCommandRawResult;
 function ResolveCommand(const AExe: string): string;
 function CommandExists(const AExe: string): Boolean;
@@ -157,6 +159,48 @@ begin
     { 只执行固定程序和参数数组，不经过 shell，避免命令注入。 }
     P.Options := [poUsePipes];
     P.Execute;
+    while P.Running do
+    begin
+      Result.OutputText := Result.OutputText + ReadPipeText(P.Output);
+      Result.ErrorText := Result.ErrorText + ReadPipeText(P.Stderr);
+      Sleep(20);
+    end;
+    Result.OutputText := Result.OutputText + ReadPipeText(P.Output);
+    Result.ErrorText := Result.ErrorText + ReadPipeText(P.Stderr);
+    Result.ExitCode := P.ExitStatus;
+  finally
+    P.Free;
+  end;
+end;
+
+function RunCommandWithInput(const AExe: string; const AArgs: array of string;
+  const AInput: RawByteString): TCommandResult;
+var
+  P: TProcess;
+  I: Integer;
+  ExePath: string;
+begin
+  Result.ExitCode := 0;
+  Result.OutputText := '';
+  Result.ErrorText := '';
+  ExePath := ResolveCommand(AExe);
+  if ExePath = '' then
+    ExePath := AExe;
+
+  P := TProcess.Create(nil);
+  try
+    P.Executable := ExePath;
+    for I := Low(AArgs) to High(AArgs) do
+      P.Parameters.Add(AArgs[I]);
+
+    { 密码等敏感输入只能通过子进程标准输入传递，不能放入命令行参数。
+      Linux 的 /proc 和进程列表可能被其他本机用户读取命令行参数。 }
+    P.Options := [poUsePipes];
+    P.Execute;
+    if Length(AInput) > 0 then
+      P.Input.WriteBuffer(AInput[1], Length(AInput));
+    P.CloseInput;
+
     while P.Running do
     begin
       Result.OutputText := Result.OutputText + ReadPipeText(P.Output);

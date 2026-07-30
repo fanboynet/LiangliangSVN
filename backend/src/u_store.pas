@@ -40,14 +40,19 @@ type
     procedure InitSchema;
     procedure EnsureSeedData;
     procedure RepairKnownTextEncoding;
+    procedure RepairRepositoryPaths;
+    procedure ValidateRepositoryArray(ARepos: TJSONArray; const AContext: string);
     procedure ImportLegacyJsonIfNeeded;
     function IsLoginLocked(const AUserName: string): Boolean;
     procedure RecordLoginFailure(const AUserName: string);
     procedure ClearLoginFailure(const AUserName: string);
 
     function FindUserByName(const AUserName: string): TJSONObject;
+    function FindPublicUserById(const AUserId: Integer): TJSONObject;
     function FindObjectById(const ATable, AIdField: string; const AId: Integer): TJSONObject;
     function ListUsersForConfig: TJSONArray;
+    function BuildApachePasswordForUser(const AUserName, APassword: string;
+      const AAllowDisabledFallback: Boolean): string;
     function BuildSvnTakeoverData(const AIncludeSecrets: Boolean): TJSONObject;
     function BuildRootJson: TJSONObject;
     function BuildRuleSnapshotContent: TJSONObject;
@@ -65,7 +70,8 @@ type
     function CheckLogin(const AUserName, APassword: string; out ADisplayName: string): Boolean;
     function GetUserRole(const AUserName: string): string;
     function ListUsers: TJSONArray;
-    function AddUser(const AActor, AUserName, ADisplayName, APassword, AEmail: string): TJSONObject;
+    function AddUser(const AActor, AUserName, ADisplayName, APassword,
+      AEmail: string; const AAllowDisabledSvnPassword: Boolean = False): TJSONObject;
     function UpdateUser(const AActor: string; const AUserId: Integer; const ADisplayName, AEmail: string): TJSONObject;
     procedure DeleteUser(const AActor: string; const AUserId: Integer);
     function ResetUserPassword(const AActor: string; const AUserId: Integer; const APassword: string): TJSONObject;
@@ -99,11 +105,13 @@ type
     function BuildGeneratedPreview: TJSONObject;
     function ListSnapshots: TJSONArray;
     function GetSnapshot(const ASnapshotId: Integer): TJSONObject;
+    function GetSnapshotView(const ASnapshotId: Integer): TJSONObject;
     function BuildSnapshotRollbackPreview(const ASnapshotId: Integer): TJSONObject;
     procedure RecordApplySnapshot(const AActor, AAuthz, APasswd, AResult, AMessage: string);
     function ListRuleSnapshots: TJSONArray;
     function CreateRuleSnapshot(const AActor, AMessage: string): TJSONObject;
     function GetRuleSnapshot(const ASnapshotId: Integer): TJSONObject;
+    function GetRuleSnapshotView(const ASnapshotId: Integer): TJSONObject;
     function BuildRuleSnapshotRollbackPreview(const ASnapshotId: Integer): TJSONObject;
     function RollbackRuleSnapshot(const AActor: string; const ASnapshotId: Integer): TJSONObject;
 
@@ -130,6 +138,231 @@ begin
     (Pos(#$C3#$A7, AValue) > 0) or
     (Pos(#$C3#$A5, AValue) > 0) or
     (Pos(#$C2, AValue) > 0);
+end;
+
+function IsSensitiveJsonField(const AName: string): Boolean;
+var
+  NameText: string;
+begin
+  NameText := LowerCase(AName);
+  Result := (NameText = 'password') or
+    (NameText = 'passwordhash') or
+    (NameText = 'apachepassword') or
+    (NameText = 'password_hash') or
+    (NameText = 'apache_password') or
+    (NameText = 'passwd');
+end;
+
+function RedactJsonText(const AText: string): string; forward;
+
+procedure RedactJsonSecrets(AData: TJSONData);
+var
+  Obj: TJSONObject;
+  Arr: TJSONArray;
+  Names: TStringList;
+  Child: TJSONData;
+  NameText, SafeText: string;
+  I: Integer;
+begin
+  if not Assigned(AData) then
+    Exit;
+
+  if AData.JSONType = jtObject then
+  begin
+    Obj := TJSONObject(AData);
+    Names := TStringList.Create;
+    try
+      { 先复制字段名再修改对象，避免 Delete/Add 改变遍历下标而跳过字段。 }
+      for I := 0 to Obj.Count - 1 do
+        Names.Add(Obj.Names[I]);
+      for I := 0 to Names.Count - 1 do
+      begin
+        NameText := Names[I];
+        Child := Obj.Find(NameText);
+        if not Assigned(Child) then
+          Continue;
+        if IsSensitiveJsonField(NameText) then
+        begin
+          JsonSetStr(Obj, NameText, '[已脱敏]');
+          Continue;
+        end;
+        if SameText(NameText, 'contentJson') and
+           (Child.JSONType = jtString) then
+        begin
+          SafeText := RedactJsonText(Child.AsString);
+          JsonSetStr(Obj, NameText, SafeText);
+          Continue;
+        end;
+        RedactJsonSecrets(Child);
+      end;
+    finally
+      Names.Free;
+    end;
+  end
+  else if AData.JSONType = jtArray then
+  begin
+    Arr := TJSONArray(AData);
+    for I := 0 to Arr.Count - 1 do
+      RedactJsonSecrets(Arr.Items[I]);
+  end;
+end;
+
+function RedactJsonText(const AText: string): string;
+var
+  Data: TJSONData;
+begin
+  Result := AText;
+  if Trim(AText) = '' then
+    Exit;
+  try
+    Data := GetJSON(AText);
+    try
+      RedactJsonSecrets(Data);
+      Result := Data.AsJSON;
+    finally
+      Data.Free;
+    end;
+  except
+    { 历史审计文本若不是合法 JSON，但出现明确秘密字段或哈希前缀，
+      宁可隐藏整段，也不能把旧版本已经记录的密码哈希继续返回给页面。 }
+    if (Pos('password_hash', LowerCase(AText)) > 0) or
+       (Pos('passwordhash', LowerCase(AText)) > 0) or
+       (Pos('apache_password', LowerCase(AText)) > 0) or
+       (Pos('apachepassword', LowerCase(AText)) > 0) or
+       (Pos('passwd', LowerCase(AText)) > 0) or
+       (Pos('$llsvn', LowerCase(AText)) > 0) or
+       (Pos('$apr1$', LowerCase(AText)) > 0) or
+       (Pos('$2a$', LowerCase(AText)) > 0) or
+       (Pos('$2b$', LowerCase(AText)) > 0) or
+       (Pos('$2y$', LowerCase(AText)) > 0) or
+       (Pos('{sha}', LowerCase(AText)) > 0) then
+      Result := '[历史内容包含敏感字段，已整体脱敏]';
+  end;
+end;
+
+function RedactPasswdText(const APasswdText: string): string;
+var
+  Lines, Output: TStringList;
+  I, P: Integer;
+  LineText, UserName, HashText: string;
+begin
+  Lines := TStringList.Create;
+  Output := TStringList.Create;
+  try
+    Lines.Text := APasswdText;
+    for I := 0 to Lines.Count - 1 do
+    begin
+      LineText := Lines[I];
+      P := Pos(':', LineText);
+      if P <= 1 then
+      begin
+        Output.Add(LineText);
+        Continue;
+      end;
+      UserName := Copy(LineText, 1, P - 1);
+      HashText := Copy(LineText, P + 1, MaxInt);
+      Output.Add(UserName + ':[密码哈希已脱敏；方案=' +
+        ApachePasswordScheme(HashText) + ']');
+    end;
+    Result := Output.Text;
+  finally
+    Output.Free;
+    Lines.Free;
+  end;
+end;
+
+function BuildSafePasswdDiff(const AOldText, ANewText: string): TJSONObject;
+var
+  OldMap, NewMap, Names, DiffLines, Lines: TStringList;
+  I, P, AddCount, DeleteCount, ChangeCount: Integer;
+  LineText, UserName, OldHash, NewHash: string;
+
+  procedure LoadMap(const AText: string; AMap: TStringList);
+  var
+    K, SeparatorPos: Integer;
+    ItemText, NameText: string;
+  begin
+    Lines.Text := AText;
+    for K := 0 to Lines.Count - 1 do
+    begin
+      ItemText := Lines[K];
+      SeparatorPos := Pos(':', ItemText);
+      if SeparatorPos <= 1 then
+        Continue;
+      NameText := Copy(ItemText, 1, SeparatorPos - 1);
+      AMap.Values[NameText] := Copy(ItemText, SeparatorPos + 1, MaxInt);
+      if Names.IndexOf(NameText) < 0 then
+        Names.Add(NameText);
+    end;
+  end;
+
+begin
+  OldMap := TStringList.Create;
+  NewMap := TStringList.Create;
+  Names := TStringList.Create;
+  DiffLines := TStringList.Create;
+  Lines := TStringList.Create;
+  try
+    OldMap.NameValueSeparator := '=';
+    NewMap.NameValueSeparator := '=';
+    OldMap.CaseSensitive := False;
+    NewMap.CaseSensitive := False;
+    Names.CaseSensitive := False;
+    Names.Sorted := True;
+    Names.Duplicates := dupIgnore;
+    LoadMap(AOldText, OldMap);
+    LoadMap(ANewText, NewMap);
+
+    AddCount := 0;
+    DeleteCount := 0;
+    ChangeCount := 0;
+    for I := 0 to Names.Count - 1 do
+    begin
+      UserName := Names[I];
+      P := OldMap.IndexOfName(UserName);
+      if P >= 0 then
+        OldHash := OldMap.ValueFromIndex[P]
+      else
+        OldHash := '';
+      P := NewMap.IndexOfName(UserName);
+      if P >= 0 then
+        NewHash := NewMap.ValueFromIndex[P]
+      else
+        NewHash := '';
+
+      if (OldHash = '') and (NewHash <> '') then
+      begin
+        Inc(AddCount);
+        DiffLines.Add('+ ' + UserName + '（新增密码项）');
+      end
+      else if (OldHash <> '') and (NewHash = '') then
+      begin
+        Inc(DeleteCount);
+        DiffLines.Add('- ' + UserName + '（删除密码项）');
+      end
+      else if not SecureTextEqual(OldHash, NewHash) then
+      begin
+        Inc(ChangeCount);
+        DiffLines.Add('~ ' + UserName + '（密码哈希已变更）');
+      end
+      else
+        DiffLines.Add('  ' + UserName);
+    end;
+
+    Result := TJSONObject.Create;
+    Result.Add('text', DiffLines.Text);
+    Result.Add('adds', AddCount);
+    Result.Add('deletes', DeleteCount);
+    Result.Add('changes', ChangeCount);
+    Result.Add('changed', (AddCount + DeleteCount + ChangeCount) > 0);
+    Result.Add('redacted', True);
+  finally
+    Lines.Free;
+    DiffLines.Free;
+    Names.Free;
+    NewMap.Free;
+    OldMap.Free;
+  end;
 end;
 
 constructor TDataStore.Create(AConfig: TAppConfig);
@@ -366,6 +599,9 @@ begin
   ImportLegacyJsonIfNeeded;
   EnsureSeedData;
   RepairKnownTextEncoding;
+  { 旧版本允许保存任意 repo_path。启动时先把历史记录收口到
+    repo_root/repoKey；无法安全解析的记录标记为 blocked。 }
+  RepairRepositoryPaths;
 end;
 
 procedure TDataStore.Save;
@@ -397,6 +633,7 @@ procedure TDataStore.ResetBootstrapAdminPassword(out AUserName,
 var
   UserObj: TJSONObject;
   Q: TSQLQuery;
+  PlatformHash, ApacheHash: string;
 begin
   { 该方法只供离线命令 --reset-admin-password 使用。调用者应先停止服务，
     由操作系统文件权限保护 SQLite；生成的新明文只输出到当前终端。 }
@@ -410,6 +647,8 @@ begin
   end;
 
   APassword := GenerateSecurePassword(20);
+  ApacheHash := BuildApachePasswordForUser(AUserName, APassword, True);
+  PlatformHash := BuildPlatformPasswordHash(APassword);
   Q := TSQLQuery.Create(nil);
   try
     Q.DataBase := FConn;
@@ -417,8 +656,8 @@ begin
     Q.SQL.Text := 'update sys_user set password_hash=:password_hash,' +
       'apache_password=:apache_password,status=''enabled'',role=''super'',updated_at=:updated_at ' +
       'where lower(username)=lower(:username)';
-    Q.Params.ParamByName('password_hash').AsString := BuildPlatformPasswordHash(APassword);
-    Q.Params.ParamByName('apache_password').AsString := BuildApacheShaPassword(APassword);
+    Q.Params.ParamByName('password_hash').AsString := PlatformHash;
+    Q.Params.ParamByName('apache_password').AsString := ApacheHash;
     Q.Params.ParamByName('updated_at').AsString := AppNowText;
     Q.Params.ParamByName('username').AsString := AUserName;
     Q.ExecSQL;
@@ -480,6 +719,61 @@ begin
   end;
 end;
 
+function TDataStore.FindPublicUserById(const AUserId: Integer): TJSONObject;
+var
+  Q: TSQLQuery;
+  ApacheHash, Scheme: string;
+begin
+  Result := nil;
+  Q := OpenQuery('select id,username,display_name,email,status,role,' +
+    'apache_password,created_at,updated_at,last_login_at from sys_user where id=' +
+    IntToStr(AUserId));
+  try
+    if Q.EOF then
+      Exit;
+
+    { API 用户对象只返回业务字段和密码方案状态，绝不返回任何可离线破解的哈希。 }
+    ApacheHash := Q.FieldByName('apache_password').AsString;
+    Scheme := ApachePasswordScheme(ApacheHash);
+    Result := TJSONObject.Create;
+    Result.Add('id', Q.FieldByName('id').AsInteger);
+    Result.Add('username', Q.FieldByName('username').AsString);
+    Result.Add('displayName', Q.FieldByName('display_name').AsString);
+    Result.Add('email', Q.FieldByName('email').AsString);
+    Result.Add('status', Q.FieldByName('status').AsString);
+    Result.Add('role', Q.FieldByName('role').AsString);
+    Result.Add('svnPasswordScheme', Scheme);
+    Result.Add('svnPasswordEnabled', Scheme <> 'disabled');
+    Result.Add('svnPasswordNeedsReset', Scheme <> 'bcrypt');
+    Result.Add('createdAt', Q.FieldByName('created_at').AsString);
+    Result.Add('updatedAt', Q.FieldByName('updated_at').AsString);
+    Result.Add('lastLoginAt', Q.FieldByName('last_login_at').AsString);
+  finally
+    Q.Free;
+  end;
+end;
+
+function TDataStore.BuildApachePasswordForUser(const AUserName,
+  APassword: string; const AAllowDisabledFallback: Boolean): string;
+begin
+  try
+    Result := BuildApacheBcryptPassword(FConfig.HtpasswdBin, AUserName,
+      APassword, FConfig.HtpasswdBcryptCost);
+  except
+    on E: Exception do
+    begin
+      if not AAllowDisabledFallback then
+        raise;
+      { 首次空库启动可能发生在 SVN/Apache 环境安装之前。
+        平台管理员仍需能登录初始化页面，但 Apache 侧使用不可登录标记，
+        直到安装 htpasswd 后重新设置密码或成功登录完成自动迁移。 }
+      Result := '!';
+      WriteLn('安全提示: ', E.Message);
+      WriteLn('安全提示: 首次管理员的 SVN Apache 密码暂时禁用；安装 htpasswd 后请重置密码。');
+    end;
+  end;
+end;
+
 function TDataStore.FindObjectById(const ATable, AIdField: string; const AId: Integer): TJSONObject;
 var
   Q: TSQLQuery;
@@ -518,7 +812,7 @@ begin
   end;
 
   UserObj := AddUser('system', FConfig.BootstrapAdmin,
-    SystemAdminDisplayNameUtf8, InitialPassword, '');
+    SystemAdminDisplayNameUtf8, InitialPassword, '', True);
   try
     ExecSQL('update sys_user set role=''super'' where username=' +
       QuotedStr(FConfig.BootstrapAdmin));
@@ -548,6 +842,111 @@ begin
     ExecSQL('update sys_user set display_name=' + QuotedStr(SystemAdminDisplayNameUtf8) +
       ', updated_at=' + QuotedStr(AppNowText) +
       ' where username=' + QuotedStr(FConfig.BootstrapAdmin));
+end;
+
+procedure TDataStore.ValidateRepositoryArray(ARepos: TJSONArray;
+  const AContext: string);
+var
+  I: Integer;
+  Obj: TJSONObject;
+  RepoKey, SafePath: string;
+begin
+  if not Assigned(ARepos) then
+    Exit;
+
+  for I := 0 to ARepos.Count - 1 do
+  begin
+    Obj := ARepos.Objects[I];
+    RepoKey := JsonGetStr(Obj, 'repoKey', '');
+    if not IsSafeKey(RepoKey, 2, 100) then
+      raise Exception.Create(AContext + '包含非法仓库标识：' + RepoKey);
+
+    SafePath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+      JsonGetStr(Obj, 'repoPath', ''), False);
+    { 旧快照允许 repoPath 留空；通过校验后统一写回服务端推导的规范路径。 }
+    JsonSetStr(Obj, 'repoPath', SafePath);
+  end;
+end;
+
+procedure TDataStore.RepairRepositoryPaths;
+var
+  Q: TSQLQuery;
+  Rows: TJSONArray;
+  Row: TJSONObject;
+  I, ChangedCount, BlockedCount: Integer;
+  RepoId: Integer;
+  RepoKey, StoredPath, SafePath, ExpectedPath, StatusText: string;
+begin
+  Rows := TJSONArray.Create;
+  ChangedCount := 0;
+  BlockedCount := 0;
+  try
+    Q := OpenQuery('select id,repo_key,repo_path,status from svn_repository order by id');
+    try
+      while not Q.EOF do
+      begin
+        Row := TJSONObject.Create;
+        Row.Add('id', Q.FieldByName('id').AsInteger);
+        Row.Add('repoKey', Q.FieldByName('repo_key').AsString);
+        Row.Add('repoPath', Q.FieldByName('repo_path').AsString);
+        Row.Add('status', Q.FieldByName('status').AsString);
+        Rows.Add(Row);
+        Q.Next;
+      end;
+    finally
+      Q.Free;
+    end;
+
+    for I := 0 to Rows.Count - 1 do
+    begin
+      Row := Rows.Objects[I];
+      RepoId := JsonGetInt(Row, 'id', 0);
+      RepoKey := JsonGetStr(Row, 'repoKey', '');
+      StoredPath := JsonGetStr(Row, 'repoPath', '');
+      StatusText := JsonGetStr(Row, 'status', 'enabled');
+
+      if IsSafeKey(RepoKey, 2, 100) then
+        ExpectedPath := ExpandFileName(
+          IncludeTrailingPathDelimiter(FConfig.RepoRoot) + RepoKey)
+      else
+        ExpectedPath := '';
+
+      try
+        if not IsSafeKey(RepoKey, 2, 100) then
+          raise Exception.Create('非法仓库标识');
+        SafePath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+          StoredPath, False);
+        if StoredPath <> SafePath then
+        begin
+          ExecSQL('update svn_repository set repo_path=' + QuotedStr(SafePath) +
+            ',updated_at=' + QuotedStr(AppNowText) + ' where id=' + IntToStr(RepoId));
+          Inc(ChangedCount);
+        end;
+      except
+        on E: Exception do
+        begin
+          { 不保留旧的越界绝对路径供后续误用。合法仓库标识改写为服务端
+            推导路径；非法标识清空路径，二者都进入 blocked 状态。 }
+          SafePath := ExpectedPath;
+          if (StoredPath <> SafePath) or (StatusText <> 'blocked') then
+          begin
+            ExecSQL('update svn_repository set repo_path=' + QuotedStr(SafePath) +
+              ',status=''blocked'',updated_at=' + QuotedStr(AppNowText) +
+              ' where id=' + IntToStr(RepoId));
+            Inc(ChangedCount);
+          end;
+          Inc(BlockedCount);
+        end;
+      end;
+    end;
+
+    if ChangedCount > 0 then
+      AddAudit('system', 'security.repo_path_repair', 'repository', '*',
+        'success', '启动时规范化仓库路径 ' + IntToStr(ChangedCount) +
+        ' 条，其中阻断 ' + IntToStr(BlockedCount) + ' 条');
+  finally
+    Rows.Free;
+  end;
 end;
 
 procedure TDataStore.ImportLegacyJsonIfNeeded;
@@ -725,6 +1124,8 @@ function TDataStore.CheckLogin(const AUserName, APassword: string; out ADisplayN
 var
   UserObj: TJSONObject;
   Q: TSQLQuery;
+  NeedsPlatformUpgrade, ApacheUpgraded: Boolean;
+  PlatformHash, ApacheHash, Scheme, UpgradeMessage: string;
 begin
   Result := False;
   ADisplayName := '';
@@ -741,15 +1142,40 @@ begin
     if JsonGetStr(UserObj, 'status', 'enabled') <> 'enabled' then
       Exit;
 
-    Result := VerifyPlatformPassword(APassword, JsonGetStr(UserObj, 'passwordHash', ''));
+    PlatformHash := JsonGetStr(UserObj, 'passwordHash', '');
+    ApacheHash := JsonGetStr(UserObj, 'apachePassword', '');
+    Result := VerifyPlatformPassword(APassword, PlatformHash,
+      NeedsPlatformUpgrade);
     if Result then
     begin
       ADisplayName := JsonGetStr(UserObj, 'displayName', AUserName);
+      ApacheUpgraded := False;
+      if NeedsPlatformUpgrade then
+        PlatformHash := BuildPlatformPasswordHash(APassword);
+
+      { 登录时掌握当前明文密码，可把历史 SHA/APR1 或首次启动禁用标记
+        平滑升级为 bcrypt。htpasswd 尚未安装时不阻断平台登录，保留原值。 }
+      Scheme := ApachePasswordScheme(ApacheHash);
+      if Scheme <> 'bcrypt' then
+      begin
+        try
+          ApacheHash := BuildApacheBcryptPassword(FConfig.HtpasswdBin,
+            AUserName, APassword, FConfig.HtpasswdBcryptCost);
+          ApacheUpgraded := True;
+        except
+          ApacheUpgraded := False;
+        end;
+      end;
+
       Q := TSQLQuery.Create(nil);
       try
         Q.DataBase := FConn;
         Q.Transaction := FTrans;
-        Q.SQL.Text := 'update sys_user set last_login_at=:last_login_at, updated_at=:updated_at where username=:username';
+        Q.SQL.Text := 'update sys_user set password_hash=:password_hash,' +
+          'apache_password=:apache_password,last_login_at=:last_login_at,' +
+          'updated_at=:updated_at where username=:username';
+        Q.Params.ParamByName('password_hash').AsString := PlatformHash;
+        Q.Params.ParamByName('apache_password').AsString := ApacheHash;
         Q.Params.ParamByName('last_login_at').AsString := AppNowText;
         Q.Params.ParamByName('updated_at').AsString := AppNowText;
         Q.Params.ParamByName('username').AsString := AUserName;
@@ -760,6 +1186,20 @@ begin
         Q.Free;
       end;
       ClearLoginFailure(AUserName);
+      if NeedsPlatformUpgrade or ApacheUpgraded then
+      begin
+        UpgradeMessage := '';
+        if NeedsPlatformUpgrade then
+          UpgradeMessage := '平台密码已升级为 PBKDF2-HMAC-SHA256';
+        if ApacheUpgraded then
+        begin
+          if UpgradeMessage <> '' then
+            UpgradeMessage := UpgradeMessage + '；';
+          UpgradeMessage := UpgradeMessage + 'Apache 密码已升级为 bcrypt';
+        end;
+        AddAudit(AUserName, 'user.password_hash_upgrade', 'user',
+          AUserName, 'success', UpgradeMessage);
+      end;
     end
     else
     begin
@@ -790,9 +1230,11 @@ function TDataStore.ListUsers: TJSONArray;
 var
   Q: TSQLQuery;
   Obj: TJSONObject;
+  ApacheHash, Scheme: string;
 begin
   Result := TJSONArray.Create;
-  Q := OpenQuery('select id,username,display_name,email,status,role,created_at,updated_at,last_login_at from sys_user order by id');
+  Q := OpenQuery('select id,username,display_name,email,status,role,' +
+    'apache_password,created_at,updated_at,last_login_at from sys_user order by id');
   try
     while not Q.EOF do
     begin
@@ -803,6 +1245,11 @@ begin
       Obj.Add('email', Q.FieldByName('email').AsString);
       Obj.Add('status', Q.FieldByName('status').AsString);
       Obj.Add('role', Q.FieldByName('role').AsString);
+      ApacheHash := Q.FieldByName('apache_password').AsString;
+      Scheme := ApachePasswordScheme(ApacheHash);
+      Obj.Add('svnPasswordScheme', Scheme);
+      Obj.Add('svnPasswordEnabled', Scheme <> 'disabled');
+      Obj.Add('svnPasswordNeedsReset', Scheme <> 'bcrypt');
       Obj.Add('createdAt', Q.FieldByName('created_at').AsString);
       Obj.Add('updatedAt', Q.FieldByName('updated_at').AsString);
       Obj.Add('lastLoginAt', Q.FieldByName('last_login_at').AsString);
@@ -839,18 +1286,30 @@ begin
   end;
 end;
 
-function TDataStore.AddUser(const AActor, AUserName, ADisplayName, APassword, AEmail: string): TJSONObject;
+function TDataStore.AddUser(const AActor, AUserName, ADisplayName, APassword,
+  AEmail: string; const AAllowDisabledSvnPassword: Boolean): TJSONObject;
 var
+  ExistingUser: TJSONObject;
   Q: TSQLQuery;
-  NowText: string;
+  NowText, PlatformHash, ApacheHash: string;
+  NewId: Integer;
 begin
   if not IsSafeKey(AUserName, 2, 64) then
     raise Exception.Create('用户名只能包含字母、数字、点、下划线和短横线，长度 2-64。');
-  if Assigned(FindUserByName(AUserName)) then
-    raise Exception.Create('用户已经存在：' + AUserName);
+  ExistingUser := FindUserByName(AUserName);
+  try
+    if Assigned(ExistingUser) then
+      raise Exception.Create('用户已经存在：' + AUserName);
+  finally
+    ExistingUser.Free;
+  end;
   if APassword = '' then
     raise Exception.Create('密码不能为空。');
 
+  { 先完整生成两类哈希，再开始数据库写入，避免 htpasswd 失败后留下半成品账号。 }
+  ApacheHash := BuildApachePasswordForUser(AUserName, APassword,
+    AAllowDisabledSvnPassword);
+  PlatformHash := BuildPlatformPasswordHash(APassword);
   NowText := AppNowText;
   Q := TSQLQuery.Create(nil);
   try
@@ -863,20 +1322,21 @@ begin
     Q.Params.ParamByName('email').AsString := AEmail;
     Q.Params.ParamByName('status').AsString := 'enabled';
     Q.Params.ParamByName('role').AsString := 'user';
-    Q.Params.ParamByName('password_hash').AsString := BuildPlatformPasswordHash(APassword);
-    Q.Params.ParamByName('apache_password').AsString := BuildApacheShaPassword(APassword);
+    Q.Params.ParamByName('password_hash').AsString := PlatformHash;
+    Q.Params.ParamByName('apache_password').AsString := ApacheHash;
     Q.Params.ParamByName('created_at').AsString := NowText;
     Q.Params.ParamByName('updated_at').AsString := NowText;
     Q.Params.ParamByName('last_login_at').AsString := '';
     Q.ExecSQL;
     FTrans.Commit;
     FTrans.StartTransaction;
+    NewId := LastInsertId;
   finally
     Q.Free;
   end;
 
   AddAudit(AActor, 'user.add', 'user', AUserName, 'success', '新增用户');
-  Result := FindUserByName(AUserName);
+  Result := FindPublicUserById(NewId);
 end;
 
 function TDataStore.UpdateUser(const AActor: string; const AUserId: Integer; const ADisplayName, AEmail: string): TJSONObject;
@@ -885,7 +1345,7 @@ var
   Q: TSQLQuery;
   UserName, BeforeJson: string;
 begin
-  BeforeObj := FindObjectById('sys_user', 'id', AUserId);
+  BeforeObj := FindPublicUserById(AUserId);
   try
     if not Assigned(BeforeObj) then
       raise Exception.Create('用户不存在。');
@@ -911,7 +1371,7 @@ begin
     Q.Free;
   end;
 
-  Result := FindUserByName(UserName);
+  Result := FindPublicUserById(AUserId);
   AddAuditDetail(AActor, 'user.update', 'user', UserName, 'success',
     '修改用户显示名和邮箱', BeforeJson, Result.AsJSON);
 end;
@@ -921,7 +1381,7 @@ var
   BeforeObj: TJSONObject;
   UserName, BeforeJson: string;
 begin
-  BeforeObj := FindObjectById('sys_user', 'id', AUserId);
+  BeforeObj := FindPublicUserById(AUserId);
   try
     if not Assigned(BeforeObj) then
       raise Exception.Create('用户不存在。');
@@ -946,21 +1406,28 @@ function TDataStore.ResetUserPassword(const AActor: string; const AUserId: Integ
 var
   UserObj: TJSONObject;
   Q: TSQLQuery;
+  UserName, PlatformHash, ApacheHash: string;
 begin
-  UserObj := FindObjectById('sys_user', 'id', AUserId);
-  if not Assigned(UserObj) then
-    raise Exception.Create('用户不存在。');
-  UserObj.Free;
+  UserObj := FindPublicUserById(AUserId);
+  try
+    if not Assigned(UserObj) then
+      raise Exception.Create('用户不存在。');
+    UserName := JsonGetStr(UserObj, 'username', '');
+  finally
+    UserObj.Free;
+  end;
   if APassword = '' then
     raise Exception.Create('密码不能为空。');
 
+  ApacheHash := BuildApachePasswordForUser(UserName, APassword, False);
+  PlatformHash := BuildPlatformPasswordHash(APassword);
   Q := TSQLQuery.Create(nil);
   try
     Q.DataBase := FConn;
     Q.Transaction := FTrans;
     Q.SQL.Text := 'update sys_user set password_hash=:password_hash, apache_password=:apache_password, updated_at=:updated_at where id=:id';
-    Q.Params.ParamByName('password_hash').AsString := BuildPlatformPasswordHash(APassword);
-    Q.Params.ParamByName('apache_password').AsString := BuildApacheShaPassword(APassword);
+    Q.Params.ParamByName('password_hash').AsString := PlatformHash;
+    Q.Params.ParamByName('apache_password').AsString := ApacheHash;
     Q.Params.ParamByName('updated_at').AsString := AppNowText;
     Q.Params.ParamByName('id').AsInteger := AUserId;
     Q.ExecSQL;
@@ -970,8 +1437,9 @@ begin
     Q.Free;
   end;
 
-  Result := FindObjectById('sys_user', 'id', AUserId);
-  AddAudit(AActor, 'user.reset_password', 'user', JsonGetStr(Result, 'username', ''), 'success', '重置用户密码');
+  Result := FindPublicUserById(AUserId);
+  AddAudit(AActor, 'user.reset_password', 'user', UserName, 'success',
+    '重置平台密码并生成 Apache bcrypt 密码');
 end;
 
 function TDataStore.SetUserStatus(const AActor: string; const AUserId: Integer; const AStatus: string): TJSONObject;
@@ -998,7 +1466,7 @@ begin
     Q.Free;
   end;
 
-  Result := FindObjectById('sys_user', 'id', AUserId);
+  Result := FindPublicUserById(AUserId);
   AddAudit(AActor, 'user.status', 'user', JsonGetStr(Result, 'username', ''), 'success', '修改用户状态为 ' + AStatus);
 end;
 
@@ -1042,7 +1510,7 @@ begin
     Q.Free;
   end;
 
-  Result := FindObjectById('sys_user', 'id', AUserId);
+  Result := FindPublicUserById(AUserId);
   AddAudit(AActor, 'user.role', 'user', UserName, 'success', '修改用户角色为 ' + ARole);
 end;
 
@@ -1248,22 +1716,40 @@ function TDataStore.ListRepos: TJSONArray;
 var
   Q: TSQLQuery;
   Obj: TJSONObject;
-  RepoPath: string;
+  RepoKey, RepoPath, PathError: string;
+  PathSafe: Boolean;
 begin
   Result := TJSONArray.Create;
   Q := OpenQuery('select * from svn_repository order by id');
   try
     while not Q.EOF do
     begin
-      RepoPath := Q.FieldByName('repo_path').AsString;
+      RepoKey := Q.FieldByName('repo_key').AsString;
+      PathSafe := True;
+      PathError := '';
+      try
+        RepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+          Q.FieldByName('repo_path').AsString, False);
+      except
+        on E: Exception do
+        begin
+          { 列表仍显示被阻断的登记，便于管理员删除或排查；危险路径本身
+            不再返回，也绝不会传给 SVN/Hook 文件操作。 }
+          RepoPath := '';
+          PathSafe := False;
+          PathError := E.Message;
+        end;
+      end;
       Obj := TJSONObject.Create;
       Obj.Add('id', Q.FieldByName('id').AsInteger);
-      Obj.Add('repoKey', Q.FieldByName('repo_key').AsString);
+      Obj.Add('repoKey', RepoKey);
       Obj.Add('displayName', Q.FieldByName('display_name').AsString);
       Obj.Add('repoPath', RepoPath);
+      Obj.Add('pathSafe', PathSafe);
+      Obj.Add('pathError', PathError);
       Obj.Add('description', Q.FieldByName('description').AsString);
       Obj.Add('status', Q.FieldByName('status').AsString);
-      Obj.Add('physicalExists', DirectoryExists(RepoPath));
+      Obj.Add('physicalExists', PathSafe and DirectoryExists(RepoPath));
       Obj.Add('createdAt', Q.FieldByName('created_at').AsString);
       Obj.Add('updatedAt', Q.FieldByName('updated_at').AsString);
       Result.Add(Obj);
@@ -1277,7 +1763,7 @@ end;
 function TDataStore.GetRepoById(const ARepoId: Integer): TJSONObject;
 var
   Raw: TJSONObject;
-  RepoPath: string;
+  RepoKey, RepoPath: string;
 begin
   Raw := FindObjectById('svn_repository', 'id', ARepoId);
   if not Assigned(Raw) then
@@ -1287,10 +1773,18 @@ begin
   Result := TJSONObject.Create;
   try
     Result.Add('id', StrToIntDef(JsonGetStr(Raw, 'id', '0'), 0));
-    Result.Add('repoKey', JsonGetStr(Raw, 'repo_key', ''));
+    RepoKey := JsonGetStr(Raw, 'repo_key', '');
+    Result.Add('repoKey', RepoKey);
     Result.Add('displayName', JsonGetStr(Raw, 'display_name', ''));
-    RepoPath := JsonGetStr(Raw, 'repo_path', '');
+    try
+      RepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+        JsonGetStr(Raw, 'repo_path', ''), False);
+    except
+      on E: Exception do
+        raise Exception.Create('仓库路径安全检查失败，已拒绝访问：' + E.Message);
+    end;
     Result.Add('repoPath', RepoPath);
+    Result.Add('pathSafe', True);
     Result.Add('description', JsonGetStr(Raw, 'description', ''));
     Result.Add('status', JsonGetStr(Raw, 'status', 'enabled'));
     Result.Add('physicalExists', DirectoryExists(RepoPath));
@@ -1305,11 +1799,13 @@ end;
 function TDataStore.AddRepo(const AActor, ARepoKey, ADisplayName, ARepoPath, ADescription: string): TJSONObject;
 var
   Q: TSQLQuery;
-  NowText: string;
+  NowText, SafeRepoPath: string;
   NewId: Integer;
 begin
   if not IsSafeKey(ARepoKey, 2, 100) then
     raise Exception.Create('仓库标识只能包含字母、数字、点、下划线和短横线，长度 2-100。');
+  SafeRepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot, ARepoKey,
+    ARepoPath, False);
 
   NowText := AppNowText;
   Q := TSQLQuery.Create(nil);
@@ -1320,7 +1816,7 @@ begin
       'values(:repo_key,:display_name,:repo_path,:description,:status,:created_at,:updated_at)';
     Q.Params.ParamByName('repo_key').AsString := ARepoKey;
     Q.Params.ParamByName('display_name').AsString := ADisplayName;
-    Q.Params.ParamByName('repo_path').AsString := ARepoPath;
+    Q.Params.ParamByName('repo_path').AsString := SafeRepoPath;
     Q.Params.ParamByName('description').AsString := ADescription;
     Q.Params.ParamByName('status').AsString := 'enabled';
     Q.Params.ParamByName('created_at').AsString := NowText;
@@ -1341,7 +1837,7 @@ function TDataStore.UpdateRepo(const AActor: string; const ARepoId: Integer; con
 var
   BeforeObj: TJSONObject;
   Q: TSQLQuery;
-  RepoKey, BeforeJson: string;
+  RepoKey, BeforeJson, SafeRepoPath: string;
 begin
   BeforeObj := GetRepoById(ARepoId);
   try
@@ -1352,6 +1848,8 @@ begin
   finally
     BeforeObj.Free;
   end;
+  SafeRepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+    ARepoPath, False);
 
   Q := TSQLQuery.Create(nil);
   try
@@ -1359,7 +1857,7 @@ begin
     Q.Transaction := FTrans;
     Q.SQL.Text := 'update svn_repository set display_name=:display_name,repo_path=:repo_path,description=:description,updated_at=:updated_at where id=:id';
     Q.Params.ParamByName('display_name').AsString := ADisplayName;
-    Q.Params.ParamByName('repo_path').AsString := ARepoPath;
+    Q.Params.ParamByName('repo_path').AsString := SafeRepoPath;
     Q.Params.ParamByName('description').AsString := ADescription;
     Q.Params.ParamByName('updated_at').AsString := AppNowText;
     Q.Params.ParamByName('id').AsInteger := ARepoId;
@@ -1379,19 +1877,32 @@ procedure TDataStore.DeleteRepo(const AActor: string; const ARepoId: Integer);
 var
   RepoObj: TJSONObject;
   RepoKey, RepoPath, BeforeJson: string;
+  PathSafe: Boolean;
 begin
-  RepoObj := GetRepoById(ARepoId);
+  { 删除登记不执行任何磁盘写入。这里读取原始行，使管理员能够删除被
+    v1.2.2 安全策略阻断的旧越界记录。 }
+  RepoObj := FindObjectById('svn_repository', 'id', ARepoId);
   try
     if not Assigned(RepoObj) then
       raise Exception.Create('仓库不存在。');
-    RepoKey := JsonGetStr(RepoObj, 'repoKey', IntToStr(ARepoId));
-    RepoPath := JsonGetStr(RepoObj, 'repoPath', '');
+    RepoKey := JsonGetStr(RepoObj, 'repo_key', IntToStr(ARepoId));
+    RepoPath := JsonGetStr(RepoObj, 'repo_path', '');
     BeforeJson := RepoObj.AsJSON;
   finally
     RepoObj.Free;
   end;
 
-  if DirectoryExists(RepoPath) then
+  PathSafe := False;
+  try
+    RepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot, RepoKey,
+      RepoPath, False);
+    PathSafe := True;
+  except
+    { 越界或符号链接记录只能删除数据库登记，绝不探测原路径。 }
+    PathSafe := False;
+  end;
+
+  if PathSafe and DirectoryExists(RepoPath) then
     raise Exception.Create('该仓库登记已存在实体仓库目录，暂不允许删除登记。请先由管理员确认并删除实体仓库目录：' + RepoPath);
 
   { 只删除平台登记和关联权限规则，不删除磁盘上的 SVN 仓库目录。
@@ -1795,6 +2306,19 @@ begin
             Continue;
 
           RepoPath := IncludeTrailingPathDelimiter(RepoRoot) + SR.Name;
+          try
+            { 接管扫描也必须走统一边界；尤其不能跟随 repo_root 下指向
+              任意外部目录的符号链接去读取或登记仓库。 }
+            RepoPath := ResolveManagedChildDirectory(FConfig.RepoRoot,
+              SR.Name, RepoPath, True);
+          except
+            on E: Exception do
+            begin
+              AddWarning('仓库目录未通过路径安全检查，已跳过：' + SR.Name +
+                '；' + E.Message);
+              Continue;
+            end;
+          end;
           if not IsSvnRepoDir(RepoPath) then
             Continue;
 
@@ -2051,7 +2575,9 @@ var
     ExistingId := UserIdByName(AUserName);
     EffectiveApachePassword := AApachePassword;
     if EffectiveApachePassword = '' then
-      EffectiveApachePassword := BuildApacheShaPassword(NewSalt + NewSalt);
+      { 接管数据缺少 passwd 哈希时使用 Apache 不可登录标记，不能伪造一个
+        无人知晓且算法薄弱的 SHA-1 密码。管理员后续重置即可生成 bcrypt。 }
+      EffectiveApachePassword := '!';
 
     if ExistingId > 0 then
     begin
@@ -2952,7 +3478,8 @@ begin
       Result.Add('hasSnapshot', HasSnapshot);
       Result.Add('lastSnapshotAt', SnapshotAt);
       Result.Add('authzDiff', BuildDiffObject('', ''));
-      Result.Add('passwdDiff', BuildDiffObject('', ''));
+      Result.Add('passwdDiff', BuildSafePasswdDiff('', ''));
+      Result.Add('passwdRedacted', True);
       Result.Add('message', '权限规则存在错误，已阻止生成预览。');
       Exit;
     end;
@@ -2960,13 +3487,14 @@ begin
     AuthzText := BuildAuthz;
     PasswdText := BuildPasswd;
     Result.Add('authz', AuthzText);
-    Result.Add('passwd', PasswdText);
+    Result.Add('passwd', RedactPasswdText(PasswdText));
     Result.Add('authzPath', FConfig.AuthzOutputPath);
     Result.Add('passwdPath', FConfig.PasswdOutputPath);
     Result.Add('hasSnapshot', HasSnapshot);
     Result.Add('lastSnapshotAt', SnapshotAt);
     Result.Add('authzDiff', BuildDiffObject(OldAuthz, AuthzText));
-    Result.Add('passwdDiff', BuildDiffObject(OldPasswd, PasswdText));
+    Result.Add('passwdDiff', BuildSafePasswdDiff(OldPasswd, PasswdText));
+    Result.Add('passwdRedacted', True);
   finally
     Quality.Free;
   end;
@@ -3018,9 +3546,20 @@ begin
   end;
 end;
 
+function TDataStore.GetSnapshotView(const ASnapshotId: Integer): TJSONObject;
+begin
+  Result := GetSnapshot(ASnapshotId);
+  if not Assigned(Result) then
+    Exit;
+  { 快照内部仍保存完整 passwd 以支持真正回滚，API 视图只返回脱敏文本。 }
+  JsonSetStr(Result, 'passwd',
+    RedactPasswdText(JsonGetStr(Result, 'passwd', '')));
+  Result.Add('passwdRedacted', True);
+end;
+
 function TDataStore.BuildSnapshotRollbackPreview(const ASnapshotId: Integer): TJSONObject;
 var
-  Snapshot: TJSONObject;
+  Snapshot, SafeSnapshot: TJSONObject;
   CurrentAuthz, CurrentPasswd, TargetAuthz, TargetPasswd: string;
 
   function BuildDiffObject(const AOldText, ANewText: string): TJSONObject;
@@ -3102,9 +3641,12 @@ begin
     TargetPasswd := JsonGetStr(Snapshot, 'passwd', '');
 
     Result := TJSONObject.Create;
-    Result.Add('snapshot', TJSONObject(Snapshot.Clone));
+    SafeSnapshot := TJSONObject(Snapshot.Clone);
+    JsonSetStr(SafeSnapshot, 'passwd', RedactPasswdText(TargetPasswd));
+    SafeSnapshot.Add('passwdRedacted', True);
+    Result.Add('snapshot', SafeSnapshot);
     Result.Add('authzDiff', BuildDiffObject(CurrentAuthz, TargetAuthz));
-    Result.Add('passwdDiff', BuildDiffObject(CurrentPasswd, TargetPasswd));
+    Result.Add('passwdDiff', BuildSafePasswdDiff(CurrentPasswd, TargetPasswd));
     Result.Add('authzPath', FConfig.AuthzOutputPath);
     Result.Add('passwdPath', FConfig.PasswdOutputPath);
   finally
@@ -3212,7 +3754,7 @@ begin
 
   AddAudit(AActor, 'permission.rule_snapshot_create', 'rule_snapshot',
     IntToStr(NewId), 'success', '创建结构化规则快照');
-  Result := GetRuleSnapshot(NewId);
+  Result := GetRuleSnapshotView(NewId);
 end;
 
 function TDataStore.GetRuleSnapshot(const ASnapshotId: Integer): TJSONObject;
@@ -3248,9 +3790,22 @@ begin
   end;
 end;
 
+function TDataStore.GetRuleSnapshotView(const ASnapshotId: Integer): TJSONObject;
+begin
+  Result := GetRuleSnapshot(ASnapshotId);
+  if not Assigned(Result) then
+    Exit;
+  { 结构化快照要保留哈希才能回滚，但页面只需要账号、角色、组、仓库和规则。
+    递归脱敏同时处理 content 与序列化的 contentJson。 }
+  RedactJsonSecrets(Result);
+  Result.Add('secretsRedacted', True);
+end;
+
 function TDataStore.BuildRuleSnapshotRollbackPreview(const ASnapshotId: Integer): TJSONObject;
 var
-  Snapshot, CurrentContent, TargetContent: TJSONObject;
+  Snapshot, CurrentContent, TargetContent, SafeSnapshot, SafeCurrent,
+  SafeTarget: TJSONObject;
+  RepoData: TJSONData;
   CurrentJson, TargetJson: string;
 
   function BuildDiffObject(const AOldText, ANewText: string): TJSONObject;
@@ -3330,14 +3885,23 @@ begin
     TargetContent := TJSONObject(Snapshot.Find('content'));
     if not Assigned(TargetContent) then
       raise Exception.Create('结构化规则快照内容损坏。');
-    CurrentJson := CurrentContent.AsJSON;
-    TargetJson := TargetContent.AsJSON;
+    RepoData := TargetContent.Find('repos');
+    if Assigned(RepoData) and (RepoData.JSONType = jtArray) then
+      ValidateRepositoryArray(TJSONArray(RepoData), '结构化规则快照');
+    SafeSnapshot := TJSONObject(Snapshot.Clone);
+    SafeCurrent := TJSONObject(CurrentContent.Clone);
+    SafeTarget := TJSONObject(TargetContent.Clone);
+    RedactJsonSecrets(SafeSnapshot);
+    RedactJsonSecrets(SafeCurrent);
+    RedactJsonSecrets(SafeTarget);
+    CurrentJson := SafeCurrent.AsJSON;
+    TargetJson := SafeTarget.AsJSON;
 
     Result := TJSONObject.Create;
-    Result.Add('snapshot', TJSONObject(Snapshot.Clone));
-    Result.Add('current', CurrentContent);
-    CurrentContent := nil;
-    Result.Add('target', TJSONObject(TargetContent.Clone));
+    SafeSnapshot.Add('secretsRedacted', True);
+    Result.Add('snapshot', SafeSnapshot);
+    Result.Add('current', SafeCurrent);
+    Result.Add('target', SafeTarget);
     Result.Add('diff', BuildDiffObject(CurrentJson, TargetJson));
   finally
     CurrentContent.Free;
@@ -3395,6 +3959,9 @@ begin
     Groups := FindArray(Content, 'groups');
     Repos := FindArray(Content, 'repos');
     Rules := FindArray(Content, 'rules');
+    { 必须在删除当前配置前完成整份快照的仓库路径校验。校验失败时
+      原数据库保持不变，快照中的越界路径也不会进入运行表。 }
+    ValidateRepositoryArray(Repos, '结构化规则快照');
     BeforeJson := BeforeContent.AsJSON;
     AfterJson := Content.AsJSON;
 
@@ -3540,8 +4107,10 @@ begin
       Obj.Add('message', Q.FieldByName('message').AsString);
       Obj.Add('clientIp', Q.FieldByName('client_ip').AsString);
       Obj.Add('userAgent', Q.FieldByName('user_agent').AsString);
-      Obj.Add('beforeJson', Q.FieldByName('before_json').AsString);
-      Obj.Add('afterJson', Q.FieldByName('after_json').AsString);
+      Obj.Add('beforeJson',
+        RedactJsonText(Q.FieldByName('before_json').AsString));
+      Obj.Add('afterJson',
+        RedactJsonText(Q.FieldByName('after_json').AsString));
       Result.Add(Obj);
       Q.Next;
     end;
@@ -3574,8 +4143,12 @@ begin
     Q.Params.ParamByName('message').AsString := AMessage;
     Q.Params.ParamByName('client_ip').AsString := FClientIp;
     Q.Params.ParamByName('user_agent').AsString := FUserAgent;
-    Q.Params.ParamByName('before_json').AsString := ABeforeJson;
-    Q.Params.ParamByName('after_json').AsString := AAfterJson;
+    { 审计记录也不能成为密码哈希的旁路存储。写入前和读取时各脱敏一次，
+      兼容旧版本已经落库的敏感 before/after JSON。 }
+    Q.Params.ParamByName('before_json').AsString :=
+      RedactJsonText(ABeforeJson);
+    Q.Params.ParamByName('after_json').AsString :=
+      RedactJsonText(AAfterJson);
     Q.ExecSQL;
     FTrans.Commit;
     FTrans.StartTransaction;
@@ -3717,6 +4290,9 @@ begin
     raise Exception.Create('当前数据库不是空库。请确认后使用 replace=true 导入。');
 
   DataRoot := ImportRoot;
+
+  { 迁移导入是全量替换操作，先验证所有仓库路径，再清空任何现有表。 }
+  ValidateRepositoryArray(SourceArray('repos'), '迁移数据');
 
   ExecSQL('delete from login_failure');
   ExecSQL('delete from sys_group_member');

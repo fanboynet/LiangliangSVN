@@ -841,10 +841,13 @@ cancelled
 
 ### 10.1 输入安全
 
-- 所有路径必须限制在配置的 SVN 根目录下。
-- 禁止路径中出现 `..`、控制字符、非法 UTF-8。
+- 仓库登记路径必须严格等于 `repo_root/repoKey`，只允许配置根目录的直属子目录。
+- 仓库、备份、关键 SVN 目录和 Hook 目录拒绝符号链接，避免跟随到受管目录外。
+- 备份恢复源必须来自 `repo_backup_dir` 的直属有效 hotcopy，不能提交任意本机路径。
+- 禁止路径中出现目录跳转、控制字符或非法 UTF-8。
 - 命令参数必须使用数组传入。
 - 文件名、仓库名、组名、用户名设置明确规则。
+- Hook 模板参数使用正向字符白名单；原始 Hook 编辑默认关闭且仅限超级管理员。
 
 建议命名规则：
 
@@ -856,16 +859,19 @@ repo_key:   [a-zA-Z0-9._-]{2,100}
 
 ### 10.2 鉴权安全
 
-- 平台 session 使用 HttpOnly Cookie。
-- 启用 CSRF 防护。
+- Session 与 CSRF 分别使用 256 位操作系统 CSPRNG 随机值。
+- 平台 session 使用 `HttpOnly; SameSite=Strict; Secure` Cookie。
+- 不接受 URL `?token=`，所有认证写请求都必须通过独立 CSRF 校验。
 - 登录失败限流。
-- 管理员操作需要权限点检查。
+- API 采用逐接口、逐 HTTP 方法 RBAC 白名单，未知接口默认拒绝。
 - 高危操作可要求再次输入密码。
 - 普通用户采用 API 白名单，只允许个人信息、主动退出和仓库浏览，不能读取管理数据。
 - 仓库浏览必须在服务端按用户、用户组和路径规则裁剪，不能把前端菜单隐藏当作权限控制。
 - 会话使用可配置的滑动空闲超时，配置键为 `[security] session_timeout_minutes`，默认 120 分钟。
 - 会话、CSRF token 和最后活动时间只保存在当前进程内；服务重启后全部失效。
 - 主动注销和超时必须同时删除服务端会话并清除浏览器 Cookie。
+- 平台密码使用 PBKDF2-HMAC-SHA256；Apache 密码由官方 `htpasswd` 生成 bcrypt。
+- 用户、权限预览、快照和审计 API 不返回密码哈希；完整迁移导出仅允许 `super` 通过 POST + CSRF 获取。
 
 ### 10.3 文件写入安全
 
@@ -888,9 +894,8 @@ repo_key:   [a-zA-Z0-9._-]{2,100}
 
 ```ini
 [server]
-host=0.0.0.0
+host=127.0.0.1
 port=8080
-base_url=https://svn.example.com/admin
 
 [database]
 driver=sqlite
@@ -904,21 +909,29 @@ svnadmin_bin=/usr/bin/svnadmin
 svnlook_bin=/usr/bin/svnlook
 svn_bin=/usr/bin/svn
 svnauthz_bin=/usr/bin/svnauthz
+htpasswd_bin=/usr/bin/htpasswd
+htpasswd_bcrypt_cost=12
 public_base_url=https://svn.example.com/svn
 repo_owner=apache
 repo_group=apache
 repo_chmod=ug+rwX,o-rwx
+enable_authz_validate=1
 
 [apache]
-reload_command=/usr/bin/systemctl reload apache2
+enable_reload=0
+reload_bin=/usr/bin/systemctl
+reload_args=reload apache2
 
 [backup]
-backup_dir=/opt/liangliangsvn/backups
-retention_days=30
+repo_backup_dir=/opt/liangliangsvn/backups
 
 [security]
 session_timeout_minutes=120
 login_fail_limit=5
+login_lock_minutes=10
+cookie_secure=1
+enable_raw_hook_editor=0
+raw_hook_max_bytes=262144
 ```
 
 ## 12. Apache SVN 配置建议
@@ -1534,3 +1547,104 @@ bash build.sh --clean --install-deps  显式安装依赖、清理并编译
 - 任一检查失败时在调用 FPC 编译项目前停止，并打印 Debian 12 修复命令和 `--install-deps` 入口。
 
 该预检只验证构建所需文件是否存在，不修改 FPC 配置文件，也不假设固定的 CPU 架构或 `/usr/lib/x86_64-linux-gnu` 路径。
+
+## 21. v1.2.2 安全加固详细设计
+
+### 21.1 威胁模型与边界
+
+本版本重点防止已登录低权限账号、恶意请求参数、历史危险数据库记录和本机符号链接造成越权、秘密泄露、目录逃逸或服务端命令执行。
+
+安全边界分为四层：
+
+1. 网络层：内置 HTTP 默认只绑定回环地址，由同机 HTTPS 反向代理对外服务。
+2. 会话层：HttpOnly Cookie 保存 Session，独立 CSRF 保护所有认证写请求。
+3. 授权层：逐接口、逐方法 RBAC 白名单；仓库浏览再执行路径级 authz。
+4. 文件层：仓库和备份采用配置根目录直属子目录模型，并拒绝关键符号链接。
+
+### 21.2 网络与会话
+
+- 通过 `TBoundFPHTTPServer` 公开 FPC 3.2.2 受保护的 `Address`，激活服务前设置 `[server] host`。
+- 默认 `host=127.0.0.1`；不把已废弃的 TLS `HostName` 误当监听地址。
+- Session 和 CSRF 分别调用 Windows CNG 或 Linux `/dev/urandom` 生成 32 字节随机值。
+- 只从 `LLSVN_SESSION` Cookie 读取会话，不接受 query token 或 Bearer 兼容旁路。
+- Cookie 属性为 `HttpOnly; SameSite=Strict`，生产默认追加 `Secure`。
+- API 返回 `Cache-Control: no-store`，通用响应增加 `nosniff`、`DENY` 和 `no-referrer`。
+- FPC `CustomHeaders` 必须通过 `Values[Name]` 写入，避免形成空名称非法 HTTP 头。
+
+### 21.3 密码与秘密
+
+- 平台新密码格式为 `$llsvn2$210000$salt$digest`，算法为 PBKDF2-HMAC-SHA256。
+- 历史 `$llsvn1$` 只用于一次兼容校验，登录成功立即升级。
+- Apache 哈希调用 `htpasswd -niB -C 12`，明文密码经 stdin 输入，不进入命令行或审计日志。
+- 历史 `{SHA}`、`$apr1$` 和禁用标记在掌握正确明文密码的登录/重置流程中升级。
+- `/api/users` 只返回密码方案和是否需要重置，不返回平台或 Apache 哈希。
+- passwd 预览、快照视图、回滚 diff 和审计 before/after JSON 均在服务端脱敏。
+- 完整迁移数据仍需保留哈希用于灾备，但只能由 `super` 使用 POST + CSRF 导入导出。
+
+### 21.4 仓库与备份路径
+
+统一解析函数 `ResolveManagedChildDirectory(root, childName, requestedPath, mustExist)` 执行：
+
+- `childName` 必须满足安全标识规则且不能为 `.`/`..`。
+- 受管根目录不能直接配置为文件系统根目录。
+- 候选路径必须严格等于 `root/childName`，并确认父目录等于 `root`，不用字符串前缀判断。
+- 已存在目录项不能是符号链接，非目录占用和 broken symlink 也拒绝。
+- 仓库新增、编辑、接管、旧 JSON 迁移、全量迁移和结构化快照回滚共用该校验。
+- 启动时修复历史记录；无法安全规范化的记录清除危险路径并标记 `blocked`。
+- 恢复源只能来自 `repo_backup_dir` 下页面列出的直属完整 hotcopy。
+- 执行 `svnadmin` 前后复查仓库 `format/db/conf` 结构及关键符号链接。
+
+### 21.5 Hook 执行边界
+
+- 原始 Hook 读取和保存只允许 `super`，并由 `enable_raw_hook_editor=0` 默认关闭。
+- Hook 名固定为 `pre-commit` 或 `post-commit`，`hooks` 目录和活动 Hook 文件不能是符号链接。
+- 保存内容拒绝 NUL、空内容、非绝对路径 shebang、超长 shebang、超长单行和超限文件。
+- 写入前统一 CRLF/CR 为 LF，Linux 写入后恢复可执行权限。
+- 结构化模板可由仓库管理员使用，但每种参数都必须按业务类型解析。
+- 禁止扩展名模板只接受 1 到 50 个白名单扩展名，杜绝 `$()`、反引号、变量、通配符和引号注入。
+- Webhook 模板仍只允许 `super`，因为它具备主动访问服务端网络的能力。
+
+### 21.6 RBAC 白名单
+
+`IsAllowedApi` 默认返回拒绝，仅对明确路径、HTTP 方法和角色放行：
+
+- `user`：个人信息、注销和仓库浏览。
+- `auditor`：只读且脱敏的管理摘要、权限质量和审计。
+- `repo_admin`：仓库、结构化权限和受约束 Hook 模板管理。
+- `sysadmin`：用户组及常规系统管理，但不能分配角色、导出迁移秘密或编辑原始 Hook。
+- `super`：系统初始化、角色分配、迁移和显式开启后的原始 Hook 编辑。
+
+前端按钮隐藏只改善交互，不构成授权边界；每个请求都由服务端重新读取当前角色。
+
+### 21.7 默认配置
+
+```ini
+[server]
+host=127.0.0.1
+
+[svn]
+htpasswd_bin=/usr/bin/htpasswd
+htpasswd_bcrypt_cost=12
+enable_authz_validate=1
+
+[security]
+cookie_secure=1
+enable_raw_hook_editor=0
+raw_hook_max_bytes=262144
+```
+
+系统初始化推荐配置与 `conf/app.ini` 使用同一组安全默认值。`build.sh --install-deps` 和初始化脚本会按发行版安装 `apache2-utils` 或 `httpd-tools`。
+
+### 21.8 验证策略
+
+- `security_crypto_test.pas`：PBKDF2 标准向量、强哈希校验、旧哈希迁移标记和 CSPRNG 唯一性。
+- `security_path_hook_test.pas`：路径越界、根目录、符号链接、Hook shebang/NUL/大小/LF 及模板命令注入。
+- `security_api_test.ps1`：实际 HTTP 监听、响应头、Cookie、URL token、CSRF、RBAC、脱敏、仓库路径和备份路径。
+- Linux 目标机还需实跑符号链接分支、`bash build.sh --clean`、启停脚本和 `ss -lntp` 监听检查。
+
+### 21.9 剩余风险
+
+- 当前路径安全采用“检查后操作”，尚未使用 Linux `openat/O_NOFOLLOW` 完全消除本机高权限并发替换竞态。
+- 内置 HTTP 不直接提供 TLS，生产必须通过可信 HTTPS 反向代理；跨机明文代理不在安全默认范围。
+- `X-Forwarded-For` 默认按同机可信代理使用；未来版本应增加可信代理来源配置。
+- 历史迁移文件和 SQLite 内仍包含密码哈希，必须按敏感备份管理并限制文件权限。

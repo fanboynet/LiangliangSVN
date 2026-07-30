@@ -61,19 +61,19 @@ install_build_dependencies() {
     info "检测到 apt，安装 Debian/Ubuntu 编译依赖..."
     run_privileged apt-get update
     run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-      build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates
+      build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates apache2-utils
   elif command -v dnf >/dev/null 2>&1; then
     info "检测到 dnf，安装 RHEL/Rocky/Alma 编译依赖..."
     run_privileged dnf install -y \
-      gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates
+      gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates httpd-tools
   elif command -v yum >/dev/null 2>&1; then
     info "检测到 yum，安装 RHEL/CentOS 编译依赖..."
     run_privileged yum install -y \
-      gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates
+      gcc binutils glibc-devel sqlite-devel sqlite curl ca-certificates httpd-tools
   elif command -v zypper >/dev/null 2>&1; then
     info "检测到 zypper，安装 openSUSE/SLES 编译依赖..."
     run_privileged zypper --non-interactive install \
-      gcc binutils glibc-devel sqlite3-devel sqlite3 curl ca-certificates
+      gcc binutils glibc-devel sqlite3-devel sqlite3 curl ca-certificates apache2-utils
   else
     die "未识别 apt-get、dnf、yum 或 zypper，请按发行版手工安装 GCC、binutils、glibc 开发包和 SQLite 开发包。"
   fi
@@ -83,7 +83,7 @@ print_dependency_hint() {
   cat >&2 <<'EOF'
 [build] Debian 12 / Ubuntu 修复命令（root 执行，普通用户请在前面加 sudo）：
   apt-get update
-  apt-get install -y build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates
+  apt-get install -y build-essential binutils libc6-dev libsqlite3-dev sqlite3 curl ca-certificates apache2-utils
 
 [build] 也可以让本脚本识别发行版并安装依赖后继续编译：
   bash build.sh --install-deps

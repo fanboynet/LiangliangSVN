@@ -1631,7 +1631,7 @@ function renderRuleSnapshots() {
         <td>
           <button onclick="viewRuleSnapshot(${s.id})">查看</button>
           <button onclick="previewRuleSnapshotRollback(${s.id})">预览回滚</button>
-          ${hasPerm("canManagePermissions") ? `<button class="danger" onclick="rollbackRuleSnapshot(${s.id})">回滚</button>` : ""}
+          ${hasPerm("canManageRuleSnapshots") ? `<button class="danger" onclick="rollbackRuleSnapshot(${s.id})">回滚</button>` : ""}
         </td>
       </tr>`).join("")}</tbody>`;
 }
@@ -2405,6 +2405,17 @@ async function loadBackups() {
 function renderBackups() {
   const rows = pageSlice("backups", state.backups || []);
   renderPager("backups", (state.backups || []).length);
+  const backupSelect = $("restoreBackupPath");
+  if (backupSelect) {
+    const selectedPath = backupSelect.value;
+    backupSelect.innerHTML = `<option value="">请选择有效备份</option>` +
+      (state.backups || []).map(item =>
+        `<option value="${html(item.path)}">${html(item.name)} · ${html(item.modifiedAt || "")}</option>`
+      ).join("");
+    if ((state.backups || []).some(item => item.path === selectedPath)) {
+      backupSelect.value = selectedPath;
+    }
+  }
   $("backupsTable").innerHTML = `
     <thead><tr><th>名称</th><th>路径</th><th>时间</th></tr></thead>
     <tbody>${rows.map(b => `
@@ -2416,10 +2427,15 @@ function renderBackups() {
 }
 
 async function restoreBackup() {
+  const backupPath = $("restoreBackupPath").value;
+  if (!backupPath) {
+    toast("请选择一个服务端有效备份");
+    return;
+  }
   await api("/api/repos/restore-backup", {
     method: "POST",
     body: JSON.stringify({
-      backupPath: $("restoreBackupPath").value.trim(),
+      backupPath,
       repoKey: $("restoreRepoKey").value.trim(),
       displayName: $("restoreDisplay").value.trim()
     })
@@ -2481,7 +2497,7 @@ function renderHooks() {
         <td>${html(row.modifiedAt || "")}</td>
         <td>${(row.disabledBackups || []).length}</td>
         <td>
-          ${row.exists ? `<button onclick="editHook(${row.repoId}, '${html(row.name)}')">编辑</button>` : ""}
+          ${hasPerm("canEditRawHooks") && row.exists ? `<button onclick="editHook(${row.repoId}, '${html(row.name)}')">编辑</button>` : ""}
           ${hasPerm("canManageRepos") && row.exists ? `<button class="danger" onclick="disableHook(${row.repoId}, '${html(row.name)}')">禁用</button>` : ""}
           ${hasPerm("canManageRepos") && row.exists ? `<button class="danger" onclick="deleteHook(${row.repoId}, '${html(row.name)}')">删除</button>` : ""}
           ${hasPerm("canManageRepos") ? `<button onclick="applyHook(${row.repoId})">应用模板</button>` : ""}
@@ -3018,6 +3034,9 @@ async function loadSystemStatus() {
     `svnadmin：${commands.svnadmin?.version || (commands.svnadmin?.exists ? "可执行" : "未找到")}`,
     `svnlook：${commands.svnlook?.version || (commands.svnlook?.exists ? "可执行" : "未找到")}`,
     `svnauthz：${commands.svnauthz?.version || (commands.svnauthz?.exists ? "可执行" : "未找到")}`,
+    `htpasswd：${commands.htpasswd?.resolvedPath || (commands.htpasswd?.exists ? "可执行" : "未找到")}；bcrypt cost ${data.security?.htpasswdBcryptCost || 12}`,
+    `安全：监听 ${data.security?.listenHost || ""}:${data.security?.listenPort || ""}；Cookie Secure ${data.security?.cookieSecure ? "已启用" : "未启用"}；authz 校验 ${data.security?.authzValidateEnabled ? "已启用" : "未启用"}`,
+    `原始 Hook 编辑：${data.security?.rawHookEditorEnabled ? "已启用" : "已关闭"}；上限 ${data.security?.rawHookMaxBytes || 0} 字节`,
     `Apache reload：${data.apache?.reloadConfigured ? "已配置" : "未启用或命令不存在"}；dry-run ${data.apache?.sudoDryRunCommand || ""}`,
     `Hook：仓库 ${hookRepos.length} 个，异常 ${hookErrors} 个，缺失文件 ${hookMissing} 个`
   ];
@@ -3027,7 +3046,10 @@ async function loadSystemStatus() {
 }
 
 async function exportMigrationData() {
-  const data = await api("/api/migration/export");
+  const data = await api("/api/migration/export", {
+    method: "POST",
+    body: "{}"
+  });
   $("migrationData").value = JSON.stringify(data, null, 2);
   $("migrationMessage").textContent = `已导出：${data.exportedAt}`;
 }
