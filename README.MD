@@ -4,6 +4,10 @@
 
 LiangliangSVN 是一个使用 FPC/Delphi 技术栈开发的 Linux SVN 服务端 Web 管理平台。当前版本提供用户、用户组、仓库登记、权限规则、`authz/passwd` 生成、类 VisualSVN 的仓库在线浏览、系统环境初始化、应用快照和审计日志能力，并内置无构建依赖的现代化 Web UI。
 
+以我对SVN的理解，能加上的功能都加上了，可以和商用化的VisualSVN有得一拼。
+
+![服务器环境初始化](./image/svninit.png)
+
 ## 1. Linux 编译
 
 要求 Linux 服务器已安装 FPC、GNU 本机链接工具链以及 SQLite3 开发/运行库。FPC 的 Pascal 编译器可以独立生成目标文件，但最终生成 Linux ELF 可执行文件仍需要 `ld`、glibc CRT 对象和 GCC 运行时对象。当前主线只依赖 SQLite，PostgreSQL 已移入未来企业增强版本单独设计：
